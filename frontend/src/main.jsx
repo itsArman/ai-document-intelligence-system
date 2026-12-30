@@ -365,7 +365,7 @@ function App() {
   // Poll only while something is still processing.
   useEffect(() => {
     if (!docs.some(d => d.status === 'queued' || d.status === 'processing')) return
-    const t = setInterval(load, 3000)
+    const t = setInterval(load, 5000)
     return () => clearInterval(t)
   }, [docs, load])
   const refreshSelected = useCallback(async id => {
@@ -384,7 +384,7 @@ function App() {
   // Keep the open detail fresh while that document itself is processing.
   useEffect(() => {
     if (!selected || (selected.status !== 'queued' && selected.status !== 'processing')) return
-    const t = setInterval(() => refreshSelected(selected.id), 3000)
+    const t = setInterval(() => refreshSelected(selected.id), 5000)
     return () => clearInterval(t)
   }, [selected, refreshSelected])
 
@@ -534,7 +534,17 @@ function App() {
   })
 
   const reviewDocs = docs.filter(d => d.manual_review)
-  const reviewDoc = docs.find(d => d.id === reviewId) || null
+  // List rows are summaries (no extracted_text); fetch the full record
+  // only for the one document opened in the review popup.
+  const [reviewFull, setReviewFull] = useState(null)
+  useEffect(() => {
+    if (!reviewId) { setReviewFull(null); return }
+    let live = true
+    api(`/documents/${reviewId}`).then(d => { if (live) setReviewFull(d) }).catch(() => {})
+    return () => { live = false }
+  }, [reviewId])
+  const reviewDoc = (reviewFull && reviewFull.id === reviewId)
+    ? reviewFull : docs.find(d => d.id === reviewId) || null
   const nextReview = () => {
     const rest = reviewDocs.filter(d => d.id !== reviewId)
     setReviewId(rest.length ? rest[0].id : null)
@@ -558,7 +568,7 @@ function App() {
              : health.bangla_ocr?.reason === 'ben_data_missing'
                ? 'not ready — Bengali (ben) data missing; restart via START to auto-download it'
                : 'not ready — Tesseract not installed; restart via START to auto-install it'}</b>.
-           {' '}Workers: <b>{health.worker_concurrency}</b>, max <b>{health.max_files_per_upload}</b> files/upload.
+           {' '}Mode: <b>{health.performance_mode || 'balanced'}</b>, workers: <b>{health.worker_concurrency}</b> (OCR {health.ocr_concurrency ?? 1} at a time), max <b>{health.max_files_per_upload}</b> files/upload.
            {' '}Security guard: <b>on</b> (upload quarantine, headers, rate limit; no access key by design).</>}</p>
       </header>
 
