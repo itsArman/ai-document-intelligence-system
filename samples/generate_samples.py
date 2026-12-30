@@ -10,7 +10,7 @@ import csv
 import random
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 
 HERE = Path(__file__).resolve().parent
 LINES = [
@@ -65,11 +65,44 @@ def degraded(img: Image.Image) -> dict[str, Image.Image]:
         "low-contrast.png": ImageEnhance.Contrast(img).enhance(0.35),
         "low-res.png": img.resize((320, 220)).resize((900, 620)),
         "blur-skew-lowcontrast.png": ImageEnhance.Contrast(
-            img.rotate(5, expand=True, fillcolor="white").filter(
-                ImageFilter.GaussianBlur(1.6)
-            )
+            img.rotate(5, expand=True, fillcolor="white").filter(ImageFilter.GaussianBlur(1.6))
         ).enhance(0.45),
     }
+
+
+BANGLA_LINES = [
+    "ইনভয়েস নম্বর: INV-BN-001",
+    "তারিখ: ১৫/১২/২০২৬",
+    "সরবরাহকারী: ঢাকা ট্রেডার্স লিমিটেড",
+    "ক্রেতা: কেয়ার হোম সার্ভিসেস",
+    "মুদ্রা: টাকা",
+    "উপমোট: ২০০.০০",
+    "ভ্যাট: ২০.০০",
+    "সর্বমোট: ২২০.০০",
+]
+_BN_FONTS = [
+    "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+    "C:/Windows/Fonts/Nirmala.ttf",  # Windows Bengali font
+    "C:/Windows/Fonts/vrinda.ttf",
+]
+
+
+def bangla_image() -> Image.Image | None:
+    """Synthetic Bangla invoice scan; None if no Bengali font is present."""
+    font = None
+    for path in _BN_FONTS:
+        if Path(path).exists():
+            font = ImageFont.truetype(path, 34)
+            break
+    if font is None:
+        return None
+    img = Image.new("RGB", (1000, 640), "white")
+    draw = ImageDraw.Draw(img)
+    y = 40
+    for line in BANGLA_LINES:
+        draw.text((50, y), line, font=font, fill="black")
+        y += 70
+    return img
 
 
 def main() -> None:
@@ -105,6 +138,11 @@ def main() -> None:
         page.insert_text((72, y), f"{label}: {value}")
         y += 28
     doc.save(HERE / "sample-invoice.pdf")
+    bn = bangla_image()
+    if bn is not None:
+        bn.save(HERE / "sample-invoice-bangla.png")
+        bn.rotate(5, expand=True, fillcolor="white").save(HERE / "sample-invoice-bangla-skew.png")
+        bn.filter(ImageFilter.GaussianBlur(1.8)).save(HERE / "sample-invoice-bangla-blurred.png")
     print("samples regenerated in", HERE)
 
 

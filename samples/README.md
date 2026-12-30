@@ -27,3 +27,6 @@ The degraded images are generated deterministically by
 
 Binary sample files may be absent in a fresh GitHub clone; regenerate them
 with `python samples/generate_samples.py` (uses the pinned backend deps).
+| `sample-invoice-bangla.png` | Bangla invoice scan (needs Tesseract ben for OCR) |
+| `sample-invoice-bangla-skew.png` | Bangla scan, 5° skew |
+| `sample-invoice-bangla-blurred.png` | Bangla scan, blurred |
