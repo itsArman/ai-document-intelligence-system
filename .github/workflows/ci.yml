@@ -17,6 +17,14 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/pip install -r backend/requirements-dev.txt
+      - name: Secret scan
+        run: python scripts/security_scan.py
+      - name: Dependency audit (pip-audit)
+        run: |
+          .venv/bin/pip install pip-audit
+          # CVE-2026-137940: Pillow ImageMath crash, no fix released yet;
+          # this project never calls ImageMath. Remove ignore when fixed.
+          .venv/bin/pip-audit -r backend/requirements.txt --ignore-vuln CVE-2026-137940
       - name: Lint (ruff)
         run: .venv/bin/ruff check backend evaluation
       - name: Tests
@@ -33,6 +41,9 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
+      - name: Dependency audit (npm audit)
+        working-directory: frontend
+        run: npm audit --audit-level=high
       - name: Install and build
         working-directory: frontend
         run: |
