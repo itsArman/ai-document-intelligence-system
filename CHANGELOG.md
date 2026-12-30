@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.3.0 — Bangla OCR, more fields, 2000-file batches, review popup (2026-12-30)
+- Bangla: label synonyms + digit conversion + টাকা->BDT in extraction;
+  optional Tesseract `ben+eng` OCR pass when English OCR is weak
+  (auto-detected, graceful when absent). Synthetic Bangla scan evaluation
+  in `evaluation/bangla_ocr_report.json`.
+- Fields: due_date, po_number, payment_terms, discount, shipping_charge,
+  amount_paid, balance_due, supplier/customer address, supplier phone/
+  email, tax_id, plus bounded `extra_fields`. Validation math accounts
+  discount/shipping and balance. Seller/Buyer/Tax Amount labels and
+  US MM/DD/YYYY (unambiguous cases) fixed from dataset findings.
+- Batch/speed: MAX_FILES_PER_UPLOAD 50 -> 2000, uploads stream to disk,
+  bounded parallel worker pool (WORKER_CONCURRENCY), fast formats first,
+  OCR fast-path accept (score + core fields), large-image downscale,
+  SQLite WAL. Mixed 100-file benchmark on dev host: 17.4 -> 43.9 docs/min.
+- Export: ALL documents (every status) in one streamed CSV/JSON with all
+  fields, line items, extra fields and full extracted_text; UTF-8 BOM.
+- Manual-review popup: original document preview beside highlighted
+  problem sections, in-place correction, auto-clear on resolve, next-item
+  navigation, Esc/ARIA. Original-file endpoint (inline, traversal-safe).
+
 ## 1.2.0 — Advisory AI + free local LLM (2026-12-30)
 - Articul8 Bivia advisory decision layer (choice API only, not a general
   LLM): routing second opinion, document-type classification, advisory-only

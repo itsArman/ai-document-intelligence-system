@@ -42,6 +42,19 @@
       accuracy, ~7.6-9.3 s/doc after 38 s model load
       (`evaluation/llm_fallback_report.json`)
 
+- [x] Bangla OCR (Tesseract ben+eng optional pass) + Bangla labels/digits;
+      synthetic Bangla scans 92.86% field accuracy
+      (`evaluation/bangla_ocr_report.json`); Latin invoice no. on Bangla
+      scans can misread (review-flagged)
+- [x] Extra invoice fields + extra_fields; discount/shipping/balance math
+- [x] 2000 files/upload, streaming to disk, parallel workers, OCR fast
+      path; mixed 100-file benchmark 17.4 -> 43.9 docs/min on dev host;
+      degraded robustness still 13/13
+- [x] Export ALL documents one streamed CSV/JSON incl. extracted_text, BOM
+- [x] Manual-review popup with original preview + problem sections,
+      in-place fix auto-clears flag; original-file endpoint
+- [x] Tests 55 -> 62 passing; frontend build passes; ruff clean
+
 ## Provided but untested (honest)
 - [ ] Docker + docker-compose (no Docker on dev host; YAML validated)
 - [ ] GitHub CI workflow (YAML validated; not run on GitHub, no push made)

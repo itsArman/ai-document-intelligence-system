@@ -74,7 +74,9 @@ brief; full rationale table in `docs_architecture.md`.
   errors with no stack traces, correction audit history. See `.env.example`.
 
 ## Setup (fresh clone → running)
-Prerequisites: Python 3.12, Node 22. Installing the pinned pip/npm
+Prerequisites: Python 3.12 exactly (3.13+ has no rapidocr-onnxruntime wheel;
+verified failure on Python 3.15), Node 22. On Windows with a newer Python,
+install 3.12 alongside and create the venv with `py -3.12 -m venv .venv`. Installing the pinned pip/npm
 dependencies below is expected; no system packages are required.
 
 ```bash
@@ -87,6 +89,9 @@ cd backend && ../.venv/bin/uvicorn app.main:app --port 8000
 # 2) Frontend (new terminal)
 cd frontend && npm ci && npm run dev       # http://localhost:5173
 ```
+Windows PowerShell with scripts disabled: use `npm.cmd ci` and `npm.cmd run dev`
+instead of `npm` (avoids changing the execution policy).
+
 
 
 Sample files: binary samples (PNG/XLSX) are regenerated after cloning with
@@ -127,7 +132,8 @@ Docker (provided, **untested on the development host** — no Docker there):
 | PATCH | `/documents/{id}/correct` | Manual correction (re-validates, audit-logged) |
 | POST | `/documents/{id}/reprocess` | Reprocess from stored original |
 | GET | `/search?q=&mode=keyword\|semantic` | Keyword / TF-IDF semantic search |
-| GET | `/export?format=json\|csv` | Export completed results |
+| GET | `/documents/{id}/original` | Original file (inline preview) |
+| GET | `/export?format=json\|csv` | Export ALL documents (every status), streamed |
 | GET | `/stats` | Aggregate counts |
 | GET | `/health` · `/ready` | Liveness (OCR engine) · readiness (DB) |
 
@@ -136,7 +142,7 @@ Errors are structured: `{"detail": {"code": "UNSUPPORTED_TYPE", "message": …}}
 ## Tests, evaluation, lint
 ```bash
 .venv/bin/pip install -r backend/requirements-dev.txt
-cd backend && ../.venv/bin/python -m pytest tests/ -q   # 55 tests
+cd backend && ../.venv/bin/python -m pytest tests/ -q
 cd .. && .venv/bin/python evaluation/run_evaluation.py          # labelled set
 .venv/bin/python evaluation/ocr_robustness.py                   # degraded scans
 .venv/bin/python evaluation/large_pdf_benchmark.py              # 1000-page PDF
@@ -153,6 +159,37 @@ frontend build; it was YAML-validated locally but not executed on GitHub.
 SQLite file at `backend/data.db` by default (`DATABASE_PATH` to override);
 uploads in `backend/uploads/` (`UPLOAD_DIR`). Schema, ERD and indexes:
 `docs_architecture.md`. `init_db()` creates/migrates idempotently on startup.
+
+## Bangla OCR, fields, limits, export
+- **Bangla (বাংলা) invoices:** extraction understands Bangla labels
+  (ইনভয়েস নম্বর, তারিখ, সরবরাহকারী, ক্রেতা, উপমোট, ভ্যাট, সর্বমোট…),
+  Bangla digits (০-৯) and টাকা/৳ → BDT. For scanned Bangla, install
+  **Tesseract with the `ben` traineddata** (Windows: Tesseract installer
+  with Bengali; Ubuntu: `tesseract-ocr-ben`); it is auto-detected and runs
+  as a `ben+eng` pass when the English OCR result is weak. Without it the
+  system still works (English OCR + Bangla digital-text extraction) and
+  `/health` reports `bangla_ocr_available: false`. Measured on synthetic
+  Bangla scans: see `evaluation/bangla_ocr_report.json`
+  (`evaluation/bangla_ocr_eval.py`). Latin invoice numbers on Bangla scans
+  can be misread by ben+eng — flagged for review, never silently fixed.
+- **Fields:** invoice number/date, due date, PO number, supplier/customer
+  (+ address, phone, email, tax id), subtotal, tax, discount, shipping,
+  total, amount paid, balance due, currency, payment terms, line items,
+  plus `extra_fields` for any other `label: value` pairs. Missing = null.
+  Validation math: total = subtotal + tax - discount + shipping.
+- **Limits (env-configurable):** `MAX_FILES_PER_UPLOAD=2000`,
+  `MAX_UPLOAD_MB=25` per file, `WORKER_CONCURRENCY` parallel workers
+  (default min(4, cores)); uploads stream to disk, PDFs/spreadsheets are
+  processed before slow OCR images. Ambiguous slash dates are read
+  day-first (BD convention) unless a part cannot be a month/day.
+- **Export:** one click exports **all** documents (every status) to a
+  single CSV (UTF-8 BOM for Excel/Bangla) or JSON, streamed row by row:
+  all fields, line items, extra fields, validation errors, AI decision,
+  and the full `extracted_text`.
+- **Manual review popup:** clicking MANUAL REVIEW opens the original
+  document beside the exact problem sections (missing/mismatch math/
+  duplicate/cross-verify/low-confidence), editable in place; fixing and
+  updating re-validates and clears the flag automatically when resolved.
 
 ## Troubleshooting
 - **OCR_UNAVAILABLE** — reinstall deps: `.venv/bin/pip install -r backend/requirements.txt`;
@@ -171,8 +208,9 @@ uploads in `backend/uploads/` (`UPLOAD_DIR`). Schema, ERD and indexes:
 - Regex extraction targets labelled invoice layouts; free-form layouts yield
   nulls + manual-review flags rather than guesses. Multi-frame TIFF: first
   frame only. Encrypted PDFs are rejected with a clear error.
-- SQLite + in-process background tasks suit an MVP/demo, not thousands of
-  documents/day; a 1000-page **scanned** PDF OCRs every page and needs the
+- SQLite (WAL) + bounded in-process worker pool handle 2000-file batches
+  on one host (measured below), but multi-host scale still needs the
+  documented queue/PostgreSQL path; a 1000-page **scanned** PDF OCRs every page and needs the
   documented worker-queue scale-up (not benchmarked).
 - Docker/compose and the GitHub CI workflow are provided but **untested**
   (no Docker/GitHub run on the development host; YAML syntax validated).
