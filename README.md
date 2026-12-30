@@ -1,0 +1,194 @@
+# AI-Powered Document Intelligence System
+
+Senior AI Engineer assessment project. Upload invoices (PDF/JPG/PNG/TIFF/XLSX/
+XLS/CSV) — clean, skewed, rotated, blurred, noisy or faded scans — extract
+structured fields, validate, cross-verify, search, correct and export, with
+honest uncertainty handling: **missing fields are `null`, never invented;
+uncertain records are flagged `MANUAL_REVIEW_REQUIRED`.**
+
+## Measured results (synthetic data, real measurements — see `evaluation/`)
+- **Tests:** 55 pytest tests passing (processing, OCR incl. degraded scans,
+  spreadsheet, extraction, validation, API, security, failure scenarios,
+  Articul8 advisory layer + local-LLM guardrails, all mocked).
+- **Extraction evaluation:** 20 labelled synthetic invoices, 20/20 success,
+  **99.37% field accuracy**, ~0.03 s/document average
+  (`evaluation/evaluation_report.json`).
+- **Degraded-scan OCR:** 13/13 variants (clean, skew 3°/7°/−5°, rotated
+  90°/180°, blurred, noisy, low-contrast, dark, JPEG q30, low-res,
+  blur+skew+low-contrast) extract **all 9 checked fields correctly**
+  (`evaluation/ocr_robustness_report.json`, per-variant detail included).
+- **Large PDF:** 1000-page digital PDF processed page-by-page in **0.11 s**
+  (~8,800 pages/s, peak RSS ~58 MB) (`evaluation/large_pdf_report.json`).
+- **Free local LLM fallback (live, synthetic free-form set):** rules-only
+  field accuracy **35.42%** → rules + Ollama `qwen2.5:1.5b` **95.83%**
+  (6 paragraph/email-style invoices, 8 fields each); ~7.6–9.3 s/document
+  on this loaded 4-CPU/no-GPU host after a 38 s first-call model load
+  (`evaluation/llm_fallback_report.json`, failures included).
+- **Articul8 Bivia advisory decisions (live, synthetic):** 6/6 scenarios
+  decided sensibly — clean invoice AUTO_APPROVE (p=0.992), total mismatch /
+  missing fields / duplicate MANUAL_REVIEW (p=0.973–0.990), receipt-like
+  document RECEIPT (p=0.965), ambiguous-total candidate pick matching the
+  extracted total (p=0.996); API latency ~51–55 ms (1.86 s for the
+  candidate question) (`evaluation/articul8_decision_report.json`).
+
+All datasets are synthetic and labelled as such; no real invoices were
+available. Accuracy on real-world scans (handwriting, severe damage) is not
+claimed — see Known limitations.
+
+## Stack & design decisions
+Alternatives to the suggested technologies are explicitly allowed by the
+brief; full rationale table in `docs_architecture.md`.
+- **Backend:** Python FastAPI + SQLite (PostgreSQL-ready schema, indexed).
+  FastAPI chosen for the Python OCR/spreadsheet ecosystem in one process.
+- **Frontend:** React + Vite dashboard (stats, filters, status badges,
+  confidence/source per field, correction, history, export, responsive,
+  keyboard/ARIA basics).
+- **PDF:** PyMuPDF page-by-page; pages with <20 chars of digital text are
+  treated as scanned and sent to OCR. Encrypted PDFs fail with a clear error.
+- **OCR (multi-pass):** RapidOCR (`rapidocr-onnxruntime`, pip-only — ONNX
+  models bundled, no system binary/apt needed) + OpenCV preprocessing,
+  Tesseract binary as fallback. Original → CLAHE/sharpen-enhanced → (only if
+  still weak) deskew, adaptive threshold, denoise, 90/180/270 rotations,
+  inversion. Each pass is scored; the best wins and the chosen pass is stored
+  in metadata. `GET /health` reports the engine that will actually run.
+- **Spreadsheets:** pandas/openpyxl (+xlrd for .xls), all sheets,
+  label:value rows normalised so the same extraction rules apply to PDF,
+  Excel and CSV (enables PDF↔Excel cross-verification).
+- **Extraction:** rule/regex-first with label synonyms (Bill No, Amount
+  Payable, VAT, Vendor, Billed To…), date formats normalised to ISO
+  (`15/12/2026`, `20 Dec 2026`, …), currency symbols (৳/Tk→BDT, $→USD, €, £),
+  thousand separators, OCR digit-confusion tolerance, per-field
+  `confidence` + `source`. Optional LLM fallback (local Ollama) exists but is
+  **disabled by default; no API key was used** (mocked unit test covers it).
+- **Validation:** missing fields, invalid numerics, duplicate invoice
+  numbers, subtotal+tax vs total, line-item sums and per-item math, plus
+  PDF-PDF / PDF-Excel cross-verification by invoice number.
+- **Background jobs:** FastAPI BackgroundTasks + DB job status + UI polling.
+  Scale-up: Redis/BullMQ or Celery (documented).
+- **Search:** keyword + semantic via TF-IDF cosine similarity.
+  Scale-up: vector DB (pgvector/Qdrant).
+- **Security:** extension allow-list + magic-byte sniffing, per-file size and
+  per-request count limits, filename sanitisation (stored by document id),
+  optional `X-API-Key` auth via `API_KEY` env (off by default for demo),
+  CORS allow-list via env, per-IP rate limit, security headers, structured
+  errors with no stack traces, correction audit history. See `.env.example`.
+
+## Setup (fresh clone → running)
+Prerequisites: Python 3.12, Node 22. Installing the pinned pip/npm
+dependencies below is expected; no system packages are required.
+
+```bash
+# 1) Backend
+python3 -m venv .venv
+.venv/bin/pip install -r backend/requirements.txt
+cd backend && ../.venv/bin/uvicorn app.main:app --port 8000
+#    API docs: http://localhost:8000/docs   Health: /health   Ready: /ready
+
+# 2) Frontend (new terminal)
+cd frontend && npm ci && npm run dev       # http://localhost:5173
+```
+
+
+Sample files: binary samples (PNG/XLSX) are regenerated after cloning with
+`python samples/generate_samples.py`.
+
+Optional configuration: copy `.env.example` values into your shell
+(`API_KEY`, `CORS_ORIGINS`, `MAX_UPLOAD_MB`, `LLM_FALLBACK`,
+`ARTICUL8_API_KEY`, …). If you set `API_KEY`, also set `VITE_API_KEY` to
+the same value for the frontend.
+
+Optional free local LLM (Ollama — no paid API, no key):
+```bash
+# Install Ollama from https://ollama.com/download (user-space tarball works:
+# extract ollama-linux-amd64.tar.zst and put bin/ollama on PATH), then:
+ollama pull qwen2.5:1.5b     # ~1 GB, CPU-friendly small model
+ollama serve                  # http://127.0.0.1:11434
+LLM_FALLBACK=ollama OLLAMA_MODEL=qwen2.5:1.5b \
+  ../.venv/bin/uvicorn app.main:app --port 8000
+```
+Guardrails: temperature 0, strict JSON prompt (copy exactly, null if
+absent), a value is accepted only if it literally appears in the source
+text (grounded), the LLM never overwrites a rule-extracted value
+(conflict → manual review), accepted fields show `source="llm_local"` at
+0.60 confidence and still pass validation math. Timeout/unavailable
+degrades gracefully. See `evaluation/llm_fallback_report.json`.
+
+Docker (provided, **untested on the development host** — no Docker there):
+`docker compose up --build` → frontend http://localhost:5173, API :8000.
+
+## API
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/documents/upload` | Multi-file upload, 202 + background jobs |
+| GET | `/documents?limit&offset&status&manual_review` | Paginated, filterable list |
+| GET | `/documents/{id}/status` | Polling status |
+| GET | `/documents/{id}` | Full result, errors, text, metadata |
+| GET | `/documents/{id}/history` | Processing + correction audit trail |
+| PATCH | `/documents/{id}/correct` | Manual correction (re-validates, audit-logged) |
+| POST | `/documents/{id}/reprocess` | Reprocess from stored original |
+| GET | `/search?q=&mode=keyword\|semantic` | Keyword / TF-IDF semantic search |
+| GET | `/export?format=json\|csv` | Export completed results |
+| GET | `/stats` | Aggregate counts |
+| GET | `/health` · `/ready` | Liveness (OCR engine) · readiness (DB) |
+
+Errors are structured: `{"detail": {"code": "UNSUPPORTED_TYPE", "message": …}}`.
+
+## Tests, evaluation, lint
+```bash
+.venv/bin/pip install -r backend/requirements-dev.txt
+cd backend && ../.venv/bin/python -m pytest tests/ -q   # 55 tests
+cd .. && .venv/bin/python evaluation/run_evaluation.py          # labelled set
+.venv/bin/python evaluation/ocr_robustness.py                   # degraded scans
+.venv/bin/python evaluation/large_pdf_benchmark.py              # 1000-page PDF
+ARTICUL8_API_KEY=... .venv/bin/python evaluation/articul8_live_check.py  # optional live Bivia check
+.venv/bin/ruff check backend evaluation && .venv/bin/ruff format --check backend evaluation
+cd frontend && npm run build
+```
+Sample files for manual testing: `samples/` (see `samples/README.md`),
+including degraded scans in `samples/degraded/`.
+CI workflow (`.github/workflows/ci.yml`) runs lint + tests + evaluation +
+frontend build; it was YAML-validated locally but not executed on GitHub.
+
+## Database
+SQLite file at `backend/data.db` by default (`DATABASE_PATH` to override);
+uploads in `backend/uploads/` (`UPLOAD_DIR`). Schema, ERD and indexes:
+`docs_architecture.md`. `init_db()` creates/migrates idempotently on startup.
+
+## Troubleshooting
+- **OCR_UNAVAILABLE** — reinstall deps: `.venv/bin/pip install -r backend/requirements.txt`;
+  check `GET /health` → `ocr_engine`.
+- **401 UNAUTHORIZED** — `API_KEY` is set; send `X-API-Key` (frontend: `VITE_API_KEY`).
+- **413 FILE_TOO_LARGE / 400 UNSUPPORTED_TYPE** — see limits in `.env.example`.
+- **Frontend cannot reach API** — backend must run on :8000 (Vite proxies `/api`).
+- **Slow first OCR** — ONNX models load on first use (~seconds); degraded
+  scans intentionally run extra OCR passes (see metadata `ocr_passes_tried`).
+
+## Known limitations (honest)
+- All evaluation data is **synthetic**. Degraded variants are generated
+  degradations of a clean invoice; real-world scan accuracy (handwriting,
+  torn/folded paper, stamps over text, severe shadows) is **not measured**
+  and not claimed. Handwriting is not supported.
+- Regex extraction targets labelled invoice layouts; free-form layouts yield
+  nulls + manual-review flags rather than guesses. Multi-frame TIFF: first
+  frame only. Encrypted PDFs are rejected with a clear error.
+- SQLite + in-process background tasks suit an MVP/demo, not thousands of
+  documents/day; a 1000-page **scanned** PDF OCRs every page and needs the
+  documented worker-queue scale-up (not benchmarked).
+- Docker/compose and the GitHub CI workflow are provided but **untested**
+  (no Docker/GitHub run on the development host; YAML syntax validated).
+- Frontend build passes and the API was smoke-tested live, but the UI was
+  **not screenshot-checked** (no browser on the development host).
+- Auth is a single optional API key, not user accounts/roles; put the API
+  behind TLS/a reverse proxy for any real deployment.
+- Articul8 Bivia is advisory only and was live-verified on 6 synthetic
+  feature summaries, not real documents; its probability is a model
+  output, not a proven accuracy. The layer is disabled unless the
+  candidate sets `ARTICUL8_API_KEY`; an outage degrades to rules alone.
+- The local LLM is a small CPU model: slower per document than rules and
+  weaker than large hosted models. Grounding guardrails reject invented
+  values, but a grounded-yet-wrong pick (e.g. the wrong amount that does
+  appear in the text) is possible — hence 0.60 confidence, validation
+  math, and manual review on conflict. Optional and off by default.
+
+See `docs_architecture.md` (diagrams, schema, scale-up), `AI_DISCLOSURE.md`
+(AI-assisted development + prompts), `PROGRESS.md`, `CHANGELOG.md`.

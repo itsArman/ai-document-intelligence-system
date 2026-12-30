@@ -1,0 +1,58 @@
+# Progress — Care Guide assessment (started 2026-12-30)
+
+## Verified done
+- [x] Backend FastAPI+SQLite, Tasks 1-7 (upload/process/extract/validate/API/search/UI/tests)
+- [x] **55 pytest tests passing** (incl. degraded OCR variants, security,
+      pagination/export/history, batch upload, large PDF, Articul8 advisory
+      layer + local-LLM guardrails, all mocked)
+- [x] Evaluation: 20 synthetic invoices, 20/20 success, 99.37% field accuracy
+      (`evaluation/evaluation_report.json`)
+- [x] Degraded-scan OCR: **13/13 variants, all 9 fields correct** — clean,
+      skew 3/7/−5°, rotated 90/180°, blurred, noisy, low-contrast, dark,
+      JPEG q30, low-res, blur+skew+low-contrast
+      (`evaluation/ocr_robustness_report.json`)
+- [x] Large PDF: 1000-page digital PDF in 0.11 s, ~8,800 pages/s, RSS ~58 MB
+      (`evaluation/large_pdf_report.json`)
+- [x] Multi-pass OCR (CLAHE/sharpen, deskew, threshold, denoise, rotations,
+      inversion) with scored pass selection recorded in metadata
+- [x] API hardening: size/count limits, magic-byte sniffing, filename
+      sanitisation, optional API-key auth, CORS allow-list, rate limit,
+      security headers, structured errors, pagination/filters, stats,
+      export JSON/CSV, correction audit history, health/ready
+- [x] DB indexes + invoice_number migration; processing history verified
+- [x] Frontend dashboard (stats, filters, badges, confidence/source,
+      correction, history, export, responsive/a11y basics); build passes
+- [x] Live API smoke: degraded scan + scanned skewed PDF + XLSX completed,
+      duplicate flagged, semantic search + CSV export verified
+- [x] Ruff lint + format clean; pinned dependencies; `.env.example`;
+      sample pack incl. degraded scans; README/architecture/ERD/sequence/
+      AI disclosure/CHANGELOG
+- [x] Articul8 Bivia advisory layer (choice API only): routing second
+      opinion, document-type, advisory total-candidate pick; rules
+      authoritative, AI can only raise manual review; feature summaries
+      only (privacy), timeout/circuit-breaker/graceful disabled; persisted
+      + UI panel + `/stats` agreement rate
+- [x] Live synthetic Bivia check 6/6 sensible (clean AUTO_APPROVE p=0.992,
+      mismatch/missing/duplicate MANUAL_REVIEW, receipt RECEIPT, candidate
+      matches) — `evaluation/articul8_decision_report.json`; project calls
+      live only with candidate's `ARTICUL8_API_KEY` env (not in repo)
+- [x] Free local LLM fallback (Ollama `qwen2.5:1.5b` 986 MB, CPU, grounded-
+      only, never overwrites rules, conflict -> review, off by default);
+      live-verified: synthetic free-form set 35.42% -> **95.83%** field
+      accuracy, ~7.6-9.3 s/doc after 38 s model load
+      (`evaluation/llm_fallback_report.json`)
+
+## Provided but untested (honest)
+- [ ] Docker + docker-compose (no Docker on dev host; YAML validated)
+- [ ] GitHub CI workflow (YAML validated; not run on GitHub, no push made)
+- [ ] Frontend screenshot check (no browser on dev host; build passes)
+
+## Remaining submission steps (not code)
+- [ ] Walkthrough video recording
+- [ ] Updated CV + portfolio pack
+- [ ] Two references (academic + professional, official emails) — from candidate, never invented
+- [ ] GitHub repo push (needs candidate account/permission)
+- [ ] Form submit (target 3 Jan 2027, deadline 5 days from 30 Dec email)
+
+Note: all evaluation data is synthetic; real-world scan accuracy (handwriting,
+severe damage) is unmeasured and not claimed. Not 100% — see README limitations.
