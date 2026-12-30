@@ -15,9 +15,13 @@ async function api(path, options = {}) {
   return data
 }
 
-const FIELDS = ['invoice_number', 'invoice_date', 'supplier_name', 'customer_name',
-  'subtotal', 'tax', 'total', 'currency']
-const NUMERIC = ['subtotal', 'tax', 'total']
+const FIELDS = ['invoice_number', 'invoice_date', 'due_date', 'po_number',
+  'supplier_name', 'supplier_address', 'supplier_phone', 'supplier_email', 'tax_id',
+  'customer_name', 'customer_address', 'subtotal', 'tax', 'discount',
+  'shipping_charge', 'total', 'amount_paid', 'balance_due', 'currency', 'payment_terms']
+const NUMERIC = ['subtotal', 'tax', 'total', 'discount', 'shipping_charge',
+  'amount_paid', 'balance_due']
+const PAGE_SIZE = 50
 
 const css = `
   * { box-sizing: border-box; }
@@ -68,6 +72,18 @@ const css = `
         border: 1px solid #e4ebf2; border-radius: 8px; padding: .8rem; max-height: 320px;
         overflow: auto; }
   .scroll { overflow-x: auto; }
+  .modal-backdrop { position: fixed; inset: 0; background: rgba(10,20,35,.55);
+    display: flex; align-items: center; justify-content: center; z-index: 50; padding: 1rem; }
+  .modal { background: #fff; border-radius: 12px; max-width: 1100px; width: 100%;
+    max-height: 92vh; overflow: auto; padding: 1.2rem; }
+  .review-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+  @media (max-width: 820px) { .review-grid { grid-template-columns: 1fr; } }
+  .preview img { max-width: 100%; border: 1px solid #dde4ec; border-radius: 8px; }
+  .preview img.zoom { max-width: none; width: 180%; cursor: zoom-out; }
+  .preview iframe { width: 100%; height: 520px; border: 1px solid #dde4ec; border-radius: 8px; }
+  .problem { border: 1px solid #e7c3f5; background: #faf2fe; border-radius: 8px;
+    padding: .7rem .9rem; margin-bottom: .7rem; }
+  .problem label { display: block; margin-top: .4rem; }
   @media (max-width: 640px) { th.hide, td.hide { display: none; } }
 `
 
@@ -134,6 +150,124 @@ function AiPanel({ ai, llm }) {
   )
 }
 
+function ReviewModal({ doc, onClose, onSaved, onNext, hasNext }) {
+  const [previewUrl, setPreviewUrl] = useState('')
+  const [zoom, setZoom] = useState(false)
+  const [values, setValues] = useState({})
+  const [saving, setSaving] = useState(false)
+  const [msg, setMsg] = useState('')
+  const closeRef = useRef(null)
+  const ext = (doc.filename.split('.').pop() || '').toLowerCase()
+  const isImage = ['jpg', 'jpeg', 'png', 'tiff', 'tif'].includes(ext)
+  const errors = doc.errors || []
+  const lowConf = FIELDS.filter(f => {
+    const c = doc.result?._field_meta?.[f]?.confidence
+    return doc.result?.[f] != null && c != null && c < 0.7
+  })
+  const problemFields = [...new Set([
+    ...errors.map(e => e.field).filter(f => FIELDS.includes(f)), ...lowConf,
+    ...(errors.some(e => e.code === 'TOTAL_MISMATCH')
+      ? ['subtotal', 'tax', 'discount', 'shipping_charge', 'total'] : []),
+  ])]
+
+  useEffect(() => {
+    let url = ''
+    fetch(`/api/documents/${doc.id}/original`, { headers: headers() })
+      .then(r => (r.ok ? r.blob() : Promise.reject(new Error('preview unavailable'))))
+      .then(b => { url = URL.createObjectURL(b); setPreviewUrl(url) })
+      .catch(() => setPreviewUrl(''))
+    closeRef.current?.focus()
+    const onKey = e => { if (e.key === 'Escape') onClose() }
+    window.addEventListener('keydown', onKey)
+    return () => { window.removeEventListener('keydown', onKey)
+                   if (url) URL.revokeObjectURL(url) }
+  }, [doc.id, onClose])
+
+  const save = async () => {
+    setSaving(true); setMsg('')
+    try {
+      let updated = doc
+      for (const f of problemFields) {
+        const raw = values[f]
+        if (raw === undefined || raw === '' || String(raw) === String(doc.result?.[f] ?? '')) continue
+        const value = NUMERIC.includes(f) ? parseFloat(raw) : raw
+        updated = await api(`/documents/${doc.id}/correct`, {
+          method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ field: f, value }),
+        })
+      }
+      await onSaved(updated)
+      if (!updated.manual_review) {
+        if (hasNext) onNext()
+        else onClose()
+      } else {
+        setMsg('Saved, but still needs review: ' +
+          (updated.errors || []).map(e => e.code).join(', '))
+      }
+    } catch (e) { setMsg(e.message) } finally { setSaving(false) }
+  }
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal" role="dialog" aria-modal="true"
+           aria-label={`Review ${doc.filename}`} onClick={e => e.stopPropagation()}>
+        <div className="row" style={{ justifyContent: 'space-between' }}>
+          <h2>Manual review — {doc.filename}</h2>
+          <button ref={closeRef} className="secondary" onClick={onClose}>Close (Esc)</button>
+        </div>
+        <div className="review-grid">
+          <div className="preview">
+            <h3>Original document</h3>
+            {isImage && previewUrl
+              ? <img src={previewUrl} alt={`Original ${doc.filename}`}
+                     className={zoom ? 'zoom' : ''} onClick={() => setZoom(!zoom)}
+                     title="Click to zoom" />
+              : ext === 'pdf' && previewUrl
+                ? <iframe src={previewUrl} title={`Original ${doc.filename}`} />
+                : <pre>{doc.extracted_text || '(no preview — download via export)'}</pre>}
+          </div>
+          <div>
+            <h3>Sections to review</h3>
+            {errors.length === 0 && lowConf.length === 0 &&
+              <p className="muted">No validation errors — low-confidence or AI-flagged.</p>}
+            {errors.map((e, i) => (
+              <div className="problem" key={i}>
+                <b>{e.code}</b>{e.field ? <> — section: <b>{e.field}</b></> : null}
+                <div>{e.message}</div>
+                {e.code === 'TOTAL_MISMATCH' && doc.result && (
+                  <div className="muted">Math: subtotal {doc.result.subtotal} + tax {doc.result.tax}
+                    {' '}- discount {doc.result.discount ?? 0} + shipping {doc.result.shipping_charge ?? 0}
+                    {' '}vs total {doc.result.total}</div>)}
+              </div>))}
+            {lowConf.map(f => (
+              <div className="problem" key={f}><b>LOW_CONFIDENCE</b> — section: <b>{f}</b>
+                <div>Extracted “{String(doc.result[f])}” with confidence{' '}
+                  {doc.result._field_meta[f].confidence}. Check against the original.</div>
+              </div>))}
+            {problemFields.map(f => (
+              <div className="problem" key={'edit-' + f}>
+                <label><b>{f}</b> (extracted: {String(doc.result?.[f] ?? 'null')})
+                  <input style={{ display: 'block', width: '100%', marginTop: '.3rem' }}
+                    defaultValue={doc.result?.[f] ?? ''}
+                    onChange={e => setValues({ ...values, [f]: e.target.value })} />
+                </label>
+              </div>))}
+            {msg && <p role="alert">{msg}</p>}
+            <div className="row">
+              <button onClick={save} disabled={saving}>
+                {saving ? 'Saving…' : 'Fix & update'}</button>
+              {hasNext && <button className="secondary" onClick={onNext}>Next review item</button>}
+            </div>
+            <h3>Extracted text</h3>
+            <pre>{doc.extracted_text || '(none)'}</pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+
 function App() {
   const [docs, setDocs] = useState([])
   const [stats, setStats] = useState(null)
@@ -150,13 +284,14 @@ function App() {
   const [drag, setDrag] = useState(false)
   const [error, setError] = useState('')
   const [searching, setSearching] = useState(false)
+  const [reviewId, setReviewId] = useState(null)
   const fileRef = useRef(null)
 
   const selected = useMemo(() => docs.find(d => d.id === selectedId) || null, [docs, selectedId])
 
   const load = useCallback(async () => {
     try {
-      const params = new URLSearchParams({ limit: '100' })
+      const params = new URLSearchParams({ limit: String(PAGE_SIZE) })
       if (statusFilter) params.set('status', statusFilter)
       if (reviewOnly) params.set('manual_review', 'true')
       const [list, st] = await Promise.all([
@@ -176,7 +311,7 @@ function App() {
   // Poll only while something is still processing.
   useEffect(() => {
     if (!docs.some(d => d.status === 'queued' || d.status === 'processing')) return
-    const t = setInterval(load, 2500)
+    const t = setInterval(load, 3000)
     return () => clearInterval(t)
   }, [docs, load])
   useEffect(() => {
@@ -247,6 +382,13 @@ function App() {
     } catch (e) { setError(e.message) }
   }
 
+  const reviewDocs = docs.filter(d => d.manual_review)
+  const reviewDoc = docs.find(d => d.id === reviewId) || null
+  const nextReview = () => {
+    const rest = reviewDocs.filter(d => d.id !== reviewId)
+    setReviewId(rest.length ? rest[0].id : null)
+  }
+
   const crossErrors = (selected?.errors || []).filter(e => e.code.includes('CROSS_VERIFY'))
 
   return (
@@ -259,7 +401,9 @@ function App() {
            uncertain records are flagged for manual review.
            {health && <> OCR engine: <b>{health.ocr_engine || 'unavailable'}</b>.
            {' '}Articul8 Bivia advisory AI: <b>{health.articul8_enabled ? 'enabled' : 'disabled (no key configured)'}</b>.
-           {' '}Free local LLM fallback: <b>{health.llm_fallback_enabled ? health.llm_model : 'disabled'}</b>.</>}</p>
+           {' '}Free local LLM fallback: <b>{health.llm_fallback_enabled ? health.llm_model : 'disabled'}</b>.
+           {' '}Bangla OCR: <b>{health.bangla_ocr_available ? 'available (Tesseract ben+eng)' : 'not installed'}</b>.
+           {' '}Workers: <b>{health.worker_concurrency}</b>, max <b>{health.max_files_per_upload}</b> files/upload.</>}</p>
       </header>
 
       {error && <div className="error" role="alert">{error}</div>}
@@ -280,7 +424,9 @@ function App() {
              onDragOver={e => { e.preventDefault(); setDrag(true) }}
              onDragLeave={() => setDrag(false)}
              onDrop={e => { e.preventDefault(); setDrag(false); uploadFiles(e.dataTransfer.files) }}>
-          <p><b>Drop invoice files here</b> or choose files. Processing runs in the background.</p>
+          <p><b>Drop invoice files here</b> or choose files (up to 2000 at once).
+             Processing runs in parallel in the background; the list shows the
+             latest {PAGE_SIZE} documents, export always includes all.</p>
           <label>
             <span className="muted">Select files&nbsp;</span>
             <input ref={fileRef} type="file" multiple disabled={uploading}
@@ -307,8 +453,8 @@ function App() {
           <label><input type="checkbox" checked={reviewOnly}
             onChange={e => setReviewOnly(e.target.checked)} /> Manual review only</label>
           <button className="secondary" onClick={() => { setSearching(false); load() }}>Show all</button>
-          <button className="secondary" onClick={() => exportResults('csv')}>Export CSV</button>
-          <button className="secondary" onClick={() => exportResults('json')}>Export JSON</button>
+          <button className="secondary" onClick={() => exportResults('csv')}>Export all CSV</button>
+          <button className="secondary" onClick={() => exportResults('json')}>Export all JSON</button>
         </div>
         {searching && <p className="muted">{docs.length} search result(s)</p>}
       </section>
@@ -329,8 +475,12 @@ function App() {
                 <td>{d.result?.invoice_number ?? '—'}</td>
                 <td className="hide">{d.result?.supplier_name ?? '—'}</td>
                 <td>{d.result?.total ?? '—'} {d.result?.currency ?? ''}</td>
-                <td>{d.manual_review && <span className="badge b-review">MANUAL REVIEW</span>}</td>
-                <td>{d.status === 'failed' &&
+                <td>{d.manual_review && <button className="badge b-review"
+                  onClick={e => { e.stopPropagation(); setReviewId(d.id) }}>MANUAL REVIEW</button>}</td>
+                <td>{d.manual_review &&
+                  <button className="secondary"
+                    onClick={e => { e.stopPropagation(); setReviewId(d.id) }}>Review</button>}
+                  {d.status === 'failed' &&
                   <button className="secondary" onClick={e => reprocess(e, d.id)}>Reprocess</button>}</td>
               </tr>))}</tbody>
           </table>)}
@@ -379,6 +529,13 @@ function App() {
                     </tr>)
                 })}</tbody>
               </table></div>
+              {selected.result.extra_fields &&
+                Object.keys(selected.result.extra_fields).length > 0 && (<>
+                <h3>Extra fields</h3>
+                <div className="scroll"><table><tbody>
+                  {Object.entries(selected.result.extra_fields).map(([k, v]) => (
+                    <tr key={k}><td><b>{k}</b></td><td>{v}</td></tr>))}
+                </tbody></table></div></>)}
               <h3>Line items</h3>
               {selected.result.line_items?.length ? (
                 <div className="scroll"><table>
@@ -398,6 +555,11 @@ function App() {
               {h.detail ? <> — {h.detail}</> : null}</li>)}</ul>
             : <p className="muted">No history recorded.</p>}
         </section>)}
+      {reviewDoc && (
+        <ReviewModal key={reviewDoc.id + ':' + (reviewDoc.errors?.length || 0)} doc={reviewDoc} onClose={() => setReviewId(null)}
+          hasNext={reviewDocs.some(d => d.id !== reviewDoc.id)}
+          onNext={nextReview}
+          onSaved={async () => { await load() }} />)}
     </div>
   )
 }
