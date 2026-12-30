@@ -1,0 +1,40 @@
+name: CI
+# NOTE: authored and YAML-validated locally; GitHub Actions itself was not
+# run from the development host (no push was made for this assessment).
+on:
+  push:
+  pull_request:
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -r backend/requirements-dev.txt
+      - name: Lint (ruff)
+        run: .venv/bin/ruff check backend evaluation
+      - name: Tests
+        working-directory: backend
+        run: ../.venv/bin/python -m pytest tests/ -q
+      - name: Evaluation (synthetic labeled set)
+        run: .venv/bin/python evaluation/run_evaluation.py
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install and build
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
