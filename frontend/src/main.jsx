@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 
 // Optional API key (only needed when backend API_KEY is set): VITE_API_KEY
@@ -273,6 +273,9 @@ function App() {
   const [stats, setStats] = useState(null)
   const [health, setHealth] = useState(null)
   const [selectedId, setSelectedId] = useState(null)
+  const [selectedDoc, setSelectedDoc] = useState(null)
+  const [total, setTotal] = useState(0)
+  const [loadingMore, setLoadingMore] = useState(false)
   const [history, setHistory] = useState([])
   const [query, setQuery] = useState('')
   const [mode, setMode] = useState('keyword')
@@ -285,9 +288,16 @@ function App() {
   const [error, setError] = useState('')
   const [searching, setSearching] = useState(false)
   const [reviewId, setReviewId] = useState(null)
+  const [checked, setChecked] = useState(() => new Set())
+  const selectAllRef = useRef(null)
   const fileRef = useRef(null)
+  const detailRef = useRef(null)
+  const filterKeyRef = useRef('')
 
-  const selected = useMemo(() => docs.find(d => d.id === selectedId) || null, [docs, selectedId])
+  // Detail panel is keyed by ID, independent of the list page: polling or
+  // new uploads pushing the document out of the latest 50 must never make
+  // the panel (or typed corrections) disappear.
+  const selected = selectedDoc && selectedDoc.id === selectedId ? selectedDoc : null
 
   const load = useCallback(async () => {
     try {
@@ -296,7 +306,13 @@ function App() {
       if (reviewOnly) params.set('manual_review', 'true')
       const [list, st] = await Promise.all([
         api(`/documents?${params}`), api('/stats')])
-      setDocs(list.documents)
+      const key = `${statusFilter}|${reviewOnly}`
+      setDocs(prev => {
+        if (filterKeyRef.current !== key) { filterKeyRef.current = key; return list.documents }
+        const fresh = new Set(list.documents.map(d => d.id))
+        return [...list.documents, ...prev.filter(d => !fresh.has(d.id))]
+      })
+      setTotal(list.total)
       setStats(st)
       setError('')
     } catch (e) {
@@ -314,10 +330,49 @@ function App() {
     const t = setInterval(load, 3000)
     return () => clearInterval(t)
   }, [docs, load])
+  const refreshSelected = useCallback(async id => {
+    if (!id) return
+    try {
+      const [doc, hist] = await Promise.all([
+        api(`/documents/${id}`), api(`/documents/${id}/history`)])
+      setSelectedDoc(prev => (prev && prev.id === id ? doc : prev))
+      setHistory(hist.history)
+    } catch { /* keep last fetched copy; panel must not vanish on a poll hiccup */ }
+  }, [])
   useEffect(() => {
-    if (!selectedId) { setHistory([]); return }
-    api(`/documents/${selectedId}/history`).then(r => setHistory(r.history)).catch(() => setHistory([]))
-  }, [selectedId, docs])
+    if (!selectedId) { setHistory([]); setSelectedDoc(null); return }
+    refreshSelected(selectedId)
+  }, [selectedId, refreshSelected])
+  // Keep the open detail fresh while that document itself is processing.
+  useEffect(() => {
+    if (!selected || (selected.status !== 'queued' && selected.status !== 'processing')) return
+    const t = setInterval(() => refreshSelected(selected.id), 3000)
+    return () => clearInterval(t)
+  }, [selected, refreshSelected])
+
+  const selectDoc = d => {
+    setSelectedId(d.id)
+    setSelectedDoc(d)
+    setEdit({})
+    requestAnimationFrame(() =>
+      detailRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+  }
+
+  const loadMore = async () => {
+    setLoadingMore(true)
+    try {
+      const params = new URLSearchParams({
+        limit: String(PAGE_SIZE), offset: String(docs.length) })
+      if (statusFilter) params.set('status', statusFilter)
+      if (reviewOnly) params.set('manual_review', 'true')
+      const list = await api(`/documents?${params}`)
+      setDocs(prev => {
+        const seen = new Set(prev.map(d => d.id))
+        return [...prev, ...list.documents.filter(d => !seen.has(d.id))]
+      })
+      setTotal(list.total)
+    } catch (e) { setError(e.message) } finally { setLoadingMore(false) }
+  }
 
   const uploadFiles = async fileList => {
     const files = [...fileList]
@@ -358,7 +413,7 @@ function App() {
         body: JSON.stringify({ field, value }),
       })
       setEdit({ ...edit, [field]: '' })
-      await load()
+      await Promise.all([load(), refreshSelected(selected.id)])
     } catch (e) { setError(e.message) }
   }
 
@@ -368,19 +423,41 @@ function App() {
     catch (err) { setError(err.message) }
   }
 
-  const exportResults = async format => {
+  const exportResults = async (format, ids = null) => {
     try {
-      const res = await fetch(`/api/export?format=${format}`, { headers: headers() })
+      const qs = ids ? `&ids=${encodeURIComponent(ids.join(','))}` : ''
+      const res = await fetch(`/api/export?format=${format}${qs}`, { headers: headers() })
       if (!res.ok) throw new Error(`Export failed (${res.status})`)
       const blob = await res.blob()
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
       a.href = url
-      a.download = `invoice-results.${format}`
+      a.download = ids ? `invoice-results-selected.${format}` : `invoice-results.${format}`
       a.click()
       URL.revokeObjectURL(url)
     } catch (e) { setError(e.message) }
   }
+
+  // Selection is a Set of ids kept outside the list page, so it survives
+  // pagination, polling and filtering until the user clears it.
+  const toggleChecked = id => setChecked(prev => {
+    const next = new Set(prev)
+    if (next.has(id)) next.delete(id); else next.add(id)
+    return next
+  })
+  const pageIds = docs.map(d => d.id)
+  const pageChecked = pageIds.filter(id => checked.has(id)).length
+  const allPageChecked = pageIds.length > 0 && pageChecked === pageIds.length
+  useEffect(() => {
+    if (selectAllRef.current)
+      selectAllRef.current.indeterminate = pageChecked > 0 && !allPageChecked
+  }, [pageChecked, allPageChecked])
+  const togglePage = () => setChecked(prev => {
+    const next = new Set(prev)
+    if (allPageChecked) pageIds.forEach(id => next.delete(id))
+    else pageIds.forEach(id => next.add(id))
+    return next
+  })
 
   const reviewDocs = docs.filter(d => d.manual_review)
   const reviewDoc = docs.find(d => d.id === reviewId) || null
@@ -402,7 +479,11 @@ function App() {
            {health && <> OCR engine: <b>{health.ocr_engine || 'unavailable'}</b>.
            {' '}Articul8 Bivia advisory AI: <b>{health.articul8_enabled ? 'enabled' : 'disabled (no key configured)'}</b>.
            {' '}Free local LLM fallback: <b>{health.llm_fallback_enabled ? health.llm_model : 'disabled'}</b>.
-           {' '}Bangla OCR: <b>{health.bangla_ocr_available ? 'available (Tesseract ben+eng)' : 'not installed'}</b>.
+           {' '}Bangla OCR: <b>{health.bangla_ocr_available
+             ? 'ready (Tesseract ben+eng)'
+             : health.bangla_ocr?.reason === 'ben_data_missing'
+               ? 'not ready — Bengali (ben) data missing; restart via START to auto-download it'
+               : 'not ready — Tesseract not installed; restart via START to auto-install it'}</b>.
            {' '}Workers: <b>{health.worker_concurrency}</b>, max <b>{health.max_files_per_upload}</b> files/upload.</>}</p>
       </header>
 
@@ -425,8 +506,9 @@ function App() {
              onDragLeave={() => setDrag(false)}
              onDrop={e => { e.preventDefault(); setDrag(false); uploadFiles(e.dataTransfer.files) }}>
           <p><b>Drop invoice files here</b> or choose files (up to 2000 at once).
-             Processing runs in parallel in the background; the list shows the
-             latest {PAGE_SIZE} documents, export always includes all.</p>
+             Processing runs in parallel in the background; the list loads
+             {PAGE_SIZE} documents at a time (Load more for older ones),
+             export all includes everything, or tick rows to export only selected.</p>
           <label>
             <span className="muted">Select files&nbsp;</span>
             <input ref={fileRef} type="file" multiple disabled={uploading}
@@ -455,40 +537,23 @@ function App() {
           <button className="secondary" onClick={() => { setSearching(false); load() }}>Show all</button>
           <button className="secondary" onClick={() => exportResults('csv')}>Export all CSV</button>
           <button className="secondary" onClick={() => exportResults('json')}>Export all JSON</button>
+          <button className="secondary" disabled={checked.size === 0}
+            onClick={() => exportResults('csv', [...checked])}>
+            Export selected CSV ({checked.size})</button>
+          <button className="secondary" disabled={checked.size === 0}
+            onClick={() => exportResults('json', [...checked])}>
+            Export selected JSON ({checked.size})</button>
+          {checked.size > 0 && (
+            <button className="secondary" onClick={() => setChecked(new Set())}>
+              Clear selection</button>)}
         </div>
         {searching && <p className="muted">{docs.length} search result(s)</p>}
       </section>
 
-      <section className="panel scroll" aria-label="Documents">
-        {loading ? <p aria-live="polite">Loading documents…</p>
-          : docs.length === 0 ? <p className="muted">No documents yet — upload an invoice to begin.</p>
-          : (
-          <table>
-            <thead><tr><th>File</th><th>Status</th><th>Invoice</th>
-              <th className="hide">Supplier</th><th>Total</th><th>Review</th><th></th></tr></thead>
-            <tbody>{docs.map(d => (
-              <tr key={d.id} tabIndex={0} className={d.id === selectedId ? 'selected' : ''}
-                  onClick={() => setSelectedId(d.id)}
-                  onKeyDown={e => e.key === 'Enter' && setSelectedId(d.id)}>
-                <td>{d.filename}{d.error && <div className="muted">{d.error}</div>}</td>
-                <td><Badge status={d.status} /></td>
-                <td>{d.result?.invoice_number ?? '—'}</td>
-                <td className="hide">{d.result?.supplier_name ?? '—'}</td>
-                <td>{d.result?.total ?? '—'} {d.result?.currency ?? ''}</td>
-                <td>{d.manual_review && <button className="badge b-review"
-                  onClick={e => { e.stopPropagation(); setReviewId(d.id) }}>MANUAL REVIEW</button>}</td>
-                <td>{d.manual_review &&
-                  <button className="secondary"
-                    onClick={e => { e.stopPropagation(); setReviewId(d.id) }}>Review</button>}
-                  {d.status === 'failed' &&
-                  <button className="secondary" onClick={e => reprocess(e, d.id)}>Reprocess</button>}</td>
-              </tr>))}</tbody>
-          </table>)}
-      </section>
-
       {selected && (
-        <section className="panel" aria-label="Document detail">
-          <h2>{selected.filename} <Badge status={selected.status} />
+        <section className="panel" aria-label="Document detail" ref={detailRef}>
+          <h2>{selected.filename} <Badge status={selected.status} />{' '}
+            <button className="secondary" onClick={() => setSelectedId(null)}>Close</button>
             {selected.manual_review && <> <span className="badge b-review">MANUAL_REVIEW_REQUIRED</span></>}</h2>
           {selected.meta && <p className="muted">
             {selected.meta.method}
@@ -555,6 +620,47 @@ function App() {
               {h.detail ? <> — {h.detail}</> : null}</li>)}</ul>
             : <p className="muted">No history recorded.</p>}
         </section>)}
+      <section className="panel scroll" aria-label="Documents">
+        {loading ? <p aria-live="polite">Loading documents…</p>
+          : docs.length === 0 ? <p className="muted">No documents yet — upload an invoice to begin.</p>
+          : (
+          <table>
+            <thead><tr><th><input type="checkbox" ref={selectAllRef}
+              checked={allPageChecked} onChange={togglePage}
+              aria-label="Select all documents on this page" /></th>
+              <th>File</th><th>Status</th><th>Invoice</th>
+              <th className="hide">Supplier</th><th>Total</th><th>Review</th><th></th></tr></thead>
+            <tbody>{docs.map(d => (
+              <tr key={d.id} tabIndex={0} className={d.id === selectedId ? 'selected' : ''}
+                  onClick={() => selectDoc(d)}
+                  onKeyDown={e => e.key === 'Enter' && selectDoc(d)}>
+                <td onClick={e => e.stopPropagation()}>
+                  <input type="checkbox" checked={checked.has(d.id)}
+                    onChange={() => toggleChecked(d.id)}
+                    aria-label={`Select ${d.filename} for export`} /></td>
+                <td>{d.filename}{d.error && <div className="muted">{d.error}</div>}</td>
+                <td><Badge status={d.status} /></td>
+                <td>{d.result?.invoice_number ?? '—'}</td>
+                <td className="hide">{d.result?.supplier_name ?? '—'}</td>
+                <td>{d.result?.total ?? '—'} {d.result?.currency ?? ''}</td>
+                <td>{d.manual_review && <button className="badge b-review"
+                  onClick={e => { e.stopPropagation(); setReviewId(d.id) }}>MANUAL REVIEW</button>}</td>
+                <td>{d.manual_review &&
+                  <button className="secondary"
+                    onClick={e => { e.stopPropagation(); setReviewId(d.id) }}>Review</button>}
+                  {d.status === 'failed' &&
+                  <button className="secondary" onClick={e => reprocess(e, d.id)}>Reprocess</button>}</td>
+              </tr>))}</tbody>
+          </table>)}
+        {!searching && docs.length > 0 && (
+          <div className="row" style={{ marginTop: '.75rem' }}>
+            <span className="muted">Showing {docs.length} of {total} documents</span>
+            {docs.length < total && (
+              <button className="secondary" disabled={loadingMore} onClick={loadMore}>
+                {loadingMore ? 'Loading…' : 'Load more'}</button>)}
+          </div>)}
+      </section>
+
       {reviewDoc && (
         <ReviewModal key={reviewDoc.id + ':' + (reviewDoc.errors?.length || 0)} doc={reviewDoc} onClose={() => setReviewId(null)}
           hasNext={reviewDocs.some(d => d.id !== reviewDoc.id)}
