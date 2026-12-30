@@ -22,13 +22,21 @@ MONEY = (
     rf"|[-+]?{_DIGIT}[\dOIl]*(?:\.\d{{2}})?"
 )
 
-_CUR = r"(?:৳|Tk\.?|BDT|\$|USD|€|EUR|£|GBP|₹|INR)?"
+_CUR = r"(?:৳|Tk\.?|BDT|টাকা|\$|USD|€|EUR|£|GBP|₹|INR)?"
+_BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+
+
+def normalise_bangla_digits(text: str) -> str:
+    """Bangla digits ০-৯ -> 0-9 so dates/amounts parse with the same rules."""
+    return text.translate(_BN_DIGITS)
+
+
 _LABEL_END = r"\s*[:#]?\s*"
 # Stop a name value before the next known label (OCR sometimes merges lines).
 _NEXT_LABEL = (
     r"(?=\s+(?:invoice\s*(?:date|number|no\.?)?|customer|supplier|vendor|"
     r"sub\s*total|tax|vat|grand\s+total|total|currency|"
-    r"bill(?:ed)?\s+to|date)\s*[:#]|$)"
+    r"bill(?:ed)?\s+to|seller|buyer|due\s*date|date)\s*[:#]|$)"
 )
 
 
@@ -115,45 +123,103 @@ PATTERNS = {
         rf"\bbill\s*(?:no\.?|number|#){_LABEL_END}([A-Za-z0-9][A-Za-z0-9\-/]*)",
         rf"\breceipt\s*(?:no\.?|number|#){_LABEL_END}([A-Za-z0-9][A-Za-z0-9\-/]*)",
         r"\binv\s*[:#]\s*([A-Za-z0-9][A-Za-z0-9\-/]*)",
+        rf"(?:ইনভয়েস|চালান|বিল)\s*(?:নম্বর|নং|নাম্বার)?{_LABEL_END}([A-Za-z0-9][A-Za-z0-9\-/]*)",
     ],
     "invoice_date": [
         rf"[il1]nvoice\s*date{_LABEL_END}{_DATE}",
         rf"\b(?:bill\s*)?date{_LABEL_END}{_DATE}",
         rf"\bdated{_LABEL_END}{_DATE}",
+        rf"(?:ইনভয়েস\s*)?তারিখ{_LABEL_END}{_DATE}",
     ],
     "supplier_name": [
         rf"\bsupplier(?:\s*name)?{_LABEL_END}(.+?){_NEXT_LABEL}",
         rf"\bvendor(?:\s*name)?{_LABEL_END}(.+?){_NEXT_LABEL}",
         rf"\bsold\s*by{_LABEL_END}(.+?){_NEXT_LABEL}",
         rf"\bfrom{_LABEL_END}(.+?){_NEXT_LABEL}",
+        rf"\bseller(?:\s*name)?{_LABEL_END}(.+?){_NEXT_LABEL}",
+        rf"(?:সরবরাহকারী|বিক্রেতা)(?:\s*নাম)?{_LABEL_END}(.+?)(?:\n|$)",
     ],
     "customer_name": [
         rf"\bcustomer(?:\s*name)?{_LABEL_END}(.+?){_NEXT_LABEL}",
         rf"\bbill(?:ed)?\s*to{_LABEL_END}(.+?){_NEXT_LABEL}",
         rf"\bbuyer(?:\s*name)?{_LABEL_END}(.+?){_NEXT_LABEL}",
         rf"\bclient(?:\s*name)?{_LABEL_END}(.+?){_NEXT_LABEL}",
+        rf"(?:ক্রেতা|গ্রাহক)(?:\s*নাম)?{_LABEL_END}(.+?)(?:\n|$)",
     ],
     "subtotal": [
         rf"\bsub\s*total{_LABEL_END}{_CUR}\s*({MONEY})",
         rf"\bnet\s*amount{_LABEL_END}{_CUR}\s*({MONEY})",
+        rf"(?:উপমোট|সাবটোটাল){_LABEL_END}{_CUR}\s*({MONEY})",
     ],
     "tax": [
         rf"\btax(?:\s*\(\d+(?:\.\d+)?%\))?{_LABEL_END}{_CUR}\s*({MONEY})",
         rf"\bvat(?:\s*\(\d+(?:\.\d+)?%\))?{_LABEL_END}{_CUR}\s*({MONEY})",
         rf"\bgst(?:\s*\(\d+(?:\.\d+)?%\))?{_LABEL_END}{_CUR}\s*({MONEY})",
+        rf"\b(?:tax|vat)\s*amount{_LABEL_END}{_CUR}\s*({MONEY})",
+        rf"(?:ভ্যাট|কর)(?:\s*\(\d+(?:\.\d+)?%\))?{_LABEL_END}{_CUR}\s*({MONEY})",
     ],
     "total": [
         rf"\bgrand\s*total{_LABEL_END}{_CUR}\s*({MONEY})",
         rf"\btotal\s*(?:due|amount|payable)?{_LABEL_END}{_CUR}\s*({MONEY})",
         rf"\bamount\s*(?:payable|due){_LABEL_END}{_CUR}\s*({MONEY})",
+        rf"সর্বমোট{_LABEL_END}{_CUR}\s*({MONEY})",
+        rf"(?<!উপ)(?<!সর্ব)মোট\s*(?:টাকা|পরিমাণ)?{_LABEL_END}{_CUR}\s*({MONEY})",
+        rf"পরিশোধযোগ্য(?:\s*টাকা)?{_LABEL_END}{_CUR}\s*({MONEY})",
+    ],
+    "due_date": [
+        rf"\bdue\s*date{_LABEL_END}{_DATE}",
+        rf"\bpayment\s*due{_LABEL_END}{_DATE}",
+        rf"পরিশোধের\s*তারিখ{_LABEL_END}{_DATE}",
+    ],
+    "po_number": [
+        rf"\b(?:p\.?o\.?|purchase\s*order)\s*(?:no\.?|number|#)?{_LABEL_END}([A-Za-z0-9][A-Za-z0-9\-/]*)",
+    ],
+    "payment_terms": [
+        rf"\bpayment\s*terms{_LABEL_END}(.+?)(?:\n|$)",
+        rf"\bterms{_LABEL_END}(net\s*\d+|cod|cash[^\n]*)",
+    ],
+    "discount": [
+        rf"\bdiscount{_LABEL_END}{_CUR}\s*({MONEY})",
+        rf"ছাড়{_LABEL_END}{_CUR}\s*({MONEY})",
+    ],
+    "shipping_charge": [
+        rf"\b(?:shipping|delivery)(?:\s*charge)?{_LABEL_END}{_CUR}\s*({MONEY})",
+        rf"(?:ডেলিভারি|পরিবহন)\s*(?:চার্জ|খরচ)?{_LABEL_END}{_CUR}\s*({MONEY})",
+    ],
+    "amount_paid": [
+        rf"\b(?:amount\s*)?paid{_LABEL_END}{_CUR}\s*({MONEY})",
+        rf"পরিশোধিত{_LABEL_END}{_CUR}\s*({MONEY})",
+    ],
+    "balance_due": [
         rf"\bbalance\s*due{_LABEL_END}{_CUR}\s*({MONEY})",
+        rf"বকেয়া{_LABEL_END}{_CUR}\s*({MONEY})",
+    ],
+    "supplier_address": [
+        rf"\bsupplier\s*address{_LABEL_END}(.+?)(?:\n|$)",
+        rf"সরবরাহকারীর\s*ঠিকানা{_LABEL_END}(.+?)(?:\n|$)",
+    ],
+    "customer_address": [
+        rf"\b(?:customer|billing|delivery)\s*address{_LABEL_END}(.+?)(?:\n|$)",
+        rf"(?:ক্রেতার|গ্রাহকের)\s*ঠিকানা{_LABEL_END}(.+?)(?:\n|$)",
+    ],
+    "supplier_phone": [
+        rf"\b(?:phone|mobile|tel(?:ephone)?){_LABEL_END}([+\d][\d\s\-]{(6,)}\d)",
+        rf"(?:ফোন|মোবাইল){_LABEL_END}([+\d][\d\s\-]{(6,)}\d)",
+    ],
+    "supplier_email": [
+        rf"\b(?:e-?mail){_LABEL_END}([\w.+-]+@[\w-]+\.[\w.]+)",
+        r"([\w.+-]+@[\w-]+\.[\w.]+)",
+    ],
+    "tax_id": [
+        rf"\b(?:vat\s*(?:reg(?:istration)?|id)|tin|bin|tax\s*id)\s*(?:no\.?|number)?{_LABEL_END}([A-Za-z0-9][A-Za-z0-9\-]*)",
+        rf"(?:ভ্যাট\s*(?:রেজিস্ট্রেশন|নম্বর)|টিন|বিন){_LABEL_END}([A-Za-z0-9][A-Za-z0-9\-]*)",
     ],
     "currency": [
         r"\bcurrency\s*[:#]?\s*([A-Za-z]{3})\b",
         r"\b(USD|EUR|GBP|BDT|INR)\b",
     ],
 }
-NUMERIC = {"subtotal", "tax", "total"}
+NUMERIC = {"subtotal", "tax", "total", "discount", "shipping_charge", "amount_paid", "balance_due"}
 _SYMBOL_CURRENCY = {"৳": "BDT", "$": "USD", "€": "EUR", "£": "GBP", "₹": "INR"}
 
 
@@ -247,6 +313,91 @@ def extract_line_items(text: str) -> list[dict]:
     return items
 
 
+_KNOWN_LABEL_WORDS = (
+    "invoice",
+    "bill",
+    "receipt",
+    "date",
+    "supplier",
+    "vendor",
+    "seller",
+    "customer",
+    "buyer",
+    "client",
+    "subtotal",
+    "sub total",
+    "net amount",
+    "tax",
+    "vat",
+    "gst",
+    "total",
+    "grand total",
+    "amount payable",
+    "balance due",
+    "currency",
+    "due date",
+    "payment",
+    "discount",
+    "shipping",
+    "delivery",
+    "paid",
+    "address",
+    "phone",
+    "mobile",
+    "email",
+    "tin",
+    "bin",
+    "terms",
+    "description",
+    "item",
+    "quantity",
+    "price",
+    "ইনভয়েস",
+    "চালান",
+    "তারিখ",
+    "সরবরাহকারী",
+    "বিক্রেতা",
+    "ক্রেতা",
+    "গ্রাহক",
+    "উপমোট",
+    "ভ্যাট",
+    "কর",
+    "মোট",
+    "সর্বমোট",
+    "মুদ্রা",
+    "ছাড়",
+    "বকেয়া",
+    "ঠিকানা",
+    "ফোন",
+    "মোবাইল",
+)
+
+
+def extract_extra_fields(text: str, limit: int = 30) -> dict:
+    """Other ``label: value`` pairs not covered by structured fields.
+
+    Bounded and sanitised so invoice-specific details (bank, branch,
+    warranty, reference...) are saved instead of lost. Never invented:
+    only literal label:value lines from the document.
+    """
+    out = {}
+    for line in text.splitlines():
+        m = re.match(
+            r"^\s*([A-Za-z\u0980-\u09FF][A-Za-z0-9 /&()\-\u0980-\u09FF]{1,40}?)\s*[:#]\s*(\S.{0,120})$",
+            line,
+        )
+        if not m:
+            continue
+        label = re.sub(r"\s+", " ", m.group(1)).strip()
+        low = label.lower()
+        if any(low == k or low.startswith(k + " ") for k in _KNOWN_LABEL_WORDS):
+            continue
+        if label in out or len(out) >= limit:
+            continue
+        out[label] = m.group(2).strip()
+    return out
+
+
 def llm_fallback(text: str, missing_fields: list[str]) -> dict:
     """Free local LLM fallback (Ollama), guarded — see ``llm_local.py``.
 
@@ -272,6 +423,7 @@ def extract_invoice(text: str) -> dict:
     Returns flat field values plus ``line_items`` and ``_field_meta``
     (per-field value/confidence/source). Missing fields are None.
     """
+    text = normalise_bangla_digits(text)
     fields = {}
     for name, pats in PATTERNS.items():
         value, conf = None, 0.0
@@ -282,11 +434,17 @@ def extract_invoice(text: str) -> dict:
             raw = m.group(1).strip().strip(",")
             if name in NUMERIC:
                 value = _num(raw)
-            elif name == "invoice_date":
+            elif name in ("invoice_date", "due_date"):
                 value = _normalise_date(raw)
             elif name == "currency":
                 value = raw.upper() if raw.upper() in ("USD", "EUR", "GBP", "BDT", "INR") else None
-            elif name in ("supplier_name", "customer_name"):
+            elif name in (
+                "supplier_name",
+                "customer_name",
+                "supplier_address",
+                "customer_address",
+                "payment_terms",
+            ):
                 value = _clean_name(raw) or None
             elif name == "invoice_number":
                 # OCR reads the I in INV as 1/l: "1NV-2026-001" -> "INV-2026-001"
@@ -304,14 +462,27 @@ def extract_invoice(text: str) -> dict:
                 fields["currency"] = _field(code, 0.80, "currency_symbol")
                 break
         else:
-            if re.search(r"\bTk\.?\s*[\d,]", text):
+            if re.search(r"\bTk\.?\s*[\d,]", text) or "টাকা" in text:
                 fields["currency"] = _field("BDT", 0.80, "currency_symbol")
     items = extract_line_items(text)
     # Free local LLM fallback: only for missing / low-confidence fields,
     # grounded values only, never overwrites a rule-extracted value.
     from . import llm_local
 
-    ask = [k for k, v in fields.items() if v["value"] is None or v["confidence"] < 0.9]
+    ask = [
+        k
+        for k in (
+            "invoice_number",
+            "invoice_date",
+            "supplier_name",
+            "customer_name",
+            "subtotal",
+            "tax",
+            "total",
+            "currency",
+        )
+        if fields[k]["value"] is None or fields[k]["confidence"] < 0.9
+    ]
     llm_info = {"status": "disabled" if not llm_local.enabled() else "not_needed"}
     if llm_local.enabled() and ask:
         outcome = llm_local.query_llm(text, ask)
@@ -339,6 +510,7 @@ def extract_invoice(text: str) -> dict:
             "conflict_fields": conflicts,
         }
     result = {k: v["value"] for k, v in fields.items()}
+    result["extra_fields"] = extract_extra_fields(text)
     result["line_items"] = items
     result["_field_meta"] = fields
     result["_llm"] = llm_info

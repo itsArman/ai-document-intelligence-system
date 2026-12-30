@@ -59,11 +59,49 @@ def _get_rapidocr():
     return _rapidocr_engine
 
 
+def tesseract_cmd() -> str | None:
+    """Locate Tesseract: TESSERACT_CMD env, PATH, or the Windows default."""
+    env = os.getenv("TESSERACT_CMD")
+    if env and os.path.exists(env):
+        return env
+    found = shutil.which("tesseract")
+    if found:
+        return found
+    win = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+    return win if os.path.exists(win) else None
+
+
+_tess_langs_cache: set | None = None
+
+
+def tesseract_langs() -> set:
+    global _tess_langs_cache
+    if _tess_langs_cache is not None:
+        return _tess_langs_cache
+    langs = set()
+    cmd = tesseract_cmd()
+    if cmd:
+        try:
+            out = subprocess.run(
+                [cmd, "--list-langs"], capture_output=True, text=True, timeout=30, env=_tess_env()
+            )
+            langs = {ln.strip() for ln in out.stdout.splitlines()[1:] if ln.strip()}
+        except Exception:
+            langs = set()
+    _tess_langs_cache = langs
+    return langs
+
+
+def bangla_ocr_available() -> bool:
+    """True when Tesseract with the ben (Bangla) traineddata is usable."""
+    return "ben" in tesseract_langs()
+
+
 def ocr_engine_name() -> str | None:
     """Which OCR engine will actually run (RapidOCR preferred, Tesseract fallback)."""
     if _get_rapidocr() is not None:
         return "rapidocr-onnxruntime"
-    if shutil.which("tesseract") is not None:
+    if tesseract_cmd() is not None:
         return "tesseract"
     return None
 
@@ -106,13 +144,27 @@ def _rapidocr_run(engine, img) -> tuple[str, float]:
     return text, (sum(confs) / len(confs) if confs else 0.0)
 
 
-def _tesseract_text(img) -> str:
+def _tess_env() -> dict:
+    env = dict(os.environ)
+    return env
+
+
+def _tesseract_text(img, lang: str | None = None) -> str:
+    cmd = tesseract_cmd()
+    if not cmd:
+        raise ProcessingError("OCR_UNAVAILABLE: tesseract not found")
+    if lang is None:
+        lang = os.getenv("OCR_LANG", "ben+eng" if bangla_ocr_available() else "eng")
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
         img.save(f.name)
         path = f.name
     try:
         out = subprocess.run(
-            ["tesseract", path, "stdout", "--psm", "6"], capture_output=True, text=True, timeout=120
+            [cmd, path, "stdout", "--psm", "6", "-l", lang],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=_tess_env(),
         )
         if out.returncode != 0:
             raise ProcessingError(f"OCR_FAILED: {out.stderr.strip()[:200]}")
@@ -134,6 +186,13 @@ _KEYWORDS = (
     "currency",
     "amount",
     "bill",
+    "ইনভয়েস",
+    "সর্বমোট",
+    "উপমোট",
+    "ভ্যাট",
+    "সরবরাহকারী",
+    "ক্রেতা",
+    "তারিখ",
 )
 
 
@@ -257,7 +316,24 @@ def _variants(img):
         yield "inverted", _to_pil(255 - gray)
 
 
-_OCR_ACCEPT_SCORE = 103.0
+_OCR_ACCEPT_SCORE = 92.0  # clean scans score ~96-100; degraded stay below
+
+
+def _ocr_acceptable(text: str, score: float) -> bool:
+    """Fast-path accept: good score AND all core fields extractable, so a
+    rotated scan missing the supplier still gets its rotation passes."""
+    if score < _OCR_ACCEPT_SCORE:
+        return False
+    try:
+        from .extraction import extract_invoice
+
+        r = extract_invoice(text)
+        return all(
+            r.get(f) is not None
+            for f in ("invoice_number", "invoice_date", "supplier_name", "total")
+        )
+    except Exception:
+        return False
 
 
 def _ocr_image(data: bytes) -> tuple[str, dict]:
@@ -273,9 +349,14 @@ def _ocr_image(data: bytes) -> tuple[str, dict]:
         raise ProcessingError(f"CORRUPTED_IMAGE: {e}") from e
     if img.mode not in ("L", "RGB"):
         img = img.convert("RGB")
+    if max(img.size) > 2400:  # very large scans: cap OCR cost, keep legibility
+        scale = 2400 / max(img.size)
+        from PIL import Image as _Image
+
+        img = img.resize((int(img.width * scale), int(img.height * scale)), _Image.LANCZOS)
     engine = _get_rapidocr()
     if engine is None:
-        if shutil.which("tesseract") is not None:
+        if tesseract_cmd() is not None:
             return _tesseract_text(img), {
                 "ocr_engine": "tesseract",
                 "ocr_pass": "tesseract",
@@ -297,10 +378,31 @@ def _ocr_image(data: bytes) -> tuple[str, dict]:
         log.debug("OCR pass %s score=%.1f conf=%.2f chars=%d", name, score, conf, len(text))
         if score > best_score:
             best_text, best_score, best_pass, best_conf = text, score, name, conf
-        if best_score >= 108.0 or (tried >= 2 and best_score >= _OCR_ACCEPT_SCORE):
+        if _ocr_acceptable(best_text, best_score):  # fast path: first good pass wins
             break
+        if tried >= 2 and best_score < 40 and bangla_ocr_available():
+            break  # likely non-English script: go straight to the Bangla pass
+    # Bangla pass: RapidOCR is English/Chinese; when its best result is weak
+    # (e.g. a Bangla invoice) and Tesseract+ben is available, OCR again with
+    # ben+eng and keep whichever text scores higher. OCR_LANG=ben forces it.
+    force_bn = "ben" in os.getenv("OCR_LANG", "")
+    if bangla_ocr_available() and (force_bn or not _ocr_acceptable(best_text, best_score)):
+        try:
+            bn_text = _tesseract_text(img, lang="ben+eng")
+            bn_score = _ocr_score(bn_text, 0.85)
+            tried += 1
+            if bn_score > best_score:
+                return bn_text, {
+                    "ocr_engine": "tesseract-ben+eng",
+                    "ocr_pass": "bangla_tesseract",
+                    "ocr_passes_tried": tried,
+                    "ocr_score": round(bn_score, 1),
+                    "ocr_confidence": None,
+                }
+        except Exception as e:
+            log.warning("Bangla OCR pass failed: %s", e)
     if best_pass is None:
-        if shutil.which("tesseract") is not None:
+        if tesseract_cmd() is not None:
             return _tesseract_text(img), {
                 "ocr_engine": "tesseract",
                 "ocr_pass": "tesseract_fallback",

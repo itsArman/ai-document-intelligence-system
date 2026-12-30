@@ -40,8 +40,10 @@ def _now() -> str:
 
 
 def conn() -> sqlite3.Connection:
-    c = sqlite3.connect(DB_PATH)
+    c = sqlite3.connect(DB_PATH, timeout=30)
     c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA busy_timeout=30000")
     return c
 
 
@@ -234,3 +236,21 @@ def _row(r) -> dict:
         d[dst] = json.loads(d.pop(src)) if d.get(src) else None
     d["manual_review"] = bool(d["manual_review"])
     return d
+
+
+def iter_documents(page: int = 500):
+    """Yield every document (newest first) page by page — export of
+    thousands of rows without loading them all into memory."""
+    offset = 0
+    while True:
+        rows = list_documents(limit=page, offset=offset)
+        if not rows:
+            return
+        yield from rows
+        offset += len(rows)
+
+
+def delete_document(doc_id: str) -> None:
+    with _lock, conn() as c:
+        c.execute("DELETE FROM processing_history WHERE document_id=?", (doc_id,))
+        c.execute("DELETE FROM documents WHERE id=?", (doc_id,))

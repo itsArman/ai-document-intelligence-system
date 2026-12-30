@@ -14,13 +14,35 @@ def validate(inv: dict, existing_numbers: set | None = None) -> list[dict]:
     for f in REQUIRED:
         if inv.get(f) in (None, ""):
             err("MISSING_FIELD", f, f"{f} is missing")
-    for f in ("subtotal", "tax", "total"):
+    for f in (
+        "subtotal",
+        "tax",
+        "total",
+        "discount",
+        "shipping_charge",
+        "amount_paid",
+        "balance_due",
+    ):
         v = inv.get(f)
         if v is not None and (not isinstance(v, (int, float)) or v < 0):
             err("INVALID_NUMERIC", f, f"{f} is not a valid non-negative number: {v!r}")
     sub, tax, total = inv.get("subtotal"), inv.get("tax"), inv.get("total")
-    if None not in (sub, tax, total) and abs((sub + tax) - total) > TOL:
-        err("TOTAL_MISMATCH", "total", f"subtotal {sub} + tax {tax} != total {total}")
+    discount = inv.get("discount") or 0
+    shipping = inv.get("shipping_charge") or 0
+    if None not in (sub, tax, total) and abs((sub + tax - discount + shipping) - total) > TOL:
+        err(
+            "TOTAL_MISMATCH",
+            "total",
+            f"subtotal {sub} + tax {tax} - discount {discount} "
+            f"+ shipping {shipping} != total {total}",
+        )
+    paid, balance = inv.get("amount_paid"), inv.get("balance_due")
+    if None not in (total, paid, balance) and abs((total - paid) - balance) > TOL:
+        err(
+            "BALANCE_MISMATCH",
+            "balance_due",
+            f"total {total} - paid {paid} != balance due {balance}",
+        )
     items = inv.get("line_items") or []
     if items and sub is not None:
         s = round(sum(i.get("amount") or 0 for i in items), 2)

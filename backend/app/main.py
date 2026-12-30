@@ -24,6 +24,7 @@ import re
 import time
 import uuid
 from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import (
     BackgroundTasks,
@@ -37,14 +38,21 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import db, llm_local
 from .ai_decision import run_ai_decisions
 from .articul8_client import get_client as get_articul8_client
 from .extraction import extract_invoice
-from .processing import SUPPORTED, ProcessingError, ocr_available, ocr_engine_name, process_document
+from .processing import (
+    SUPPORTED,
+    ProcessingError,
+    bangla_ocr_available,
+    ocr_available,
+    ocr_engine_name,
+    process_document,
+)
 from .validation import cross_verify, needs_review, validate
 
 logging.basicConfig(
@@ -54,9 +62,10 @@ log = logging.getLogger("docintel.api")
 
 API_KEY = os.getenv("API_KEY", "")
 MAX_UPLOAD_BYTES = int(float(os.getenv("MAX_UPLOAD_MB", "25")) * 1024 * 1024)
-MAX_FILES = int(os.getenv("MAX_FILES_PER_UPLOAD", "50"))
-RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MINUTE", "240"))
+MAX_FILES = int(os.getenv("MAX_FILES_PER_UPLOAD", "2000"))
+RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MINUTE", "1200"))
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", os.path.join(os.path.dirname(__file__), "..", "uploads"))
+WORKER_CONCURRENCY = max(1, int(os.getenv("WORKER_CONCURRENCY", str(min(4, os.cpu_count() or 2)))))
 CORS_ORIGINS = [
     o.strip()
     for o in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
@@ -84,6 +93,8 @@ app.add_middleware(
 )
 db.init_db()
 
+_executor = ThreadPoolExecutor(max_workers=WORKER_CONCURRENCY, thread_name_prefix="docjob")
+
 _hits: dict[str, deque] = defaultdict(deque)
 
 
@@ -91,7 +102,7 @@ _hits: dict[str, deque] = defaultdict(deque)
 async def guard(request: Request, call_next):
     """Request id, basic rate limit, security headers. No sensitive logging."""
     request_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:12]
-    if request.url.path not in ("/health", "/ready") and RATE_LIMIT > 0:
+    if request.url.path not in ("/health", "/ready", "/documents/upload") and RATE_LIMIT > 0:
         ip = request.client.host if request.client else "unknown"
         now = time.time()
         window = _hits[ip]
@@ -139,10 +150,13 @@ def _stored_path(doc_id: str, filename: str) -> str:
     return os.path.join(UPLOAD_DIR, doc_id + os.path.splitext(filename)[1].lower())
 
 
-def run_job(doc_id: str, filename: str, data: bytes) -> None:
+def run_job(doc_id: str, filename: str, data: bytes | None = None) -> None:
     """Background job: process -> extract -> validate -> cross-verify -> store."""
     db.update_document(doc_id, status="processing")
     try:
+        if data is None:  # batch uploads stream to disk; read one file at a time
+            with open(_stored_path(doc_id, filename), "rb") as fh:
+                data = fh.read()
         text, meta = process_document(filename, data)
         result = extract_invoice(text)
         errors = validate(result, db.invoice_numbers(exclude_id=doc_id))
@@ -216,6 +230,9 @@ def health():
         "articul8_circuit": articul8.circuit_state(),
         "llm_fallback_enabled": llm_local.enabled(),
         "llm_model": llm_local.model_name() if llm_local.enabled() else None,
+        "bangla_ocr_available": bangla_ocr_available(),
+        "worker_concurrency": WORKER_CONCURRENCY,
+        "max_files_per_upload": MAX_FILES,
     }
 
 
@@ -239,34 +256,66 @@ async def upload(background: BackgroundTasks, files: list[UploadFile] = File(...
     if not files:
         raise _error(400, "NO_FILES", "at least one file is required")
     if len(files) > MAX_FILES:
-        raise _error(400, "TOO_MANY_FILES", f"max {MAX_FILES} files per upload, got {len(files)}")
+        raise _error(
+            400,
+            "TOO_MANY_FILES",
+            f"max {MAX_FILES} files per upload, got {len(files)}; "
+            "split into batches or raise MAX_FILES_PER_UPLOAD",
+        )
+    # Validate extensions up front; stream each file to disk in chunks so a
+    # 2000-file batch never sits in RAM. Oversize files fail that file only.
     prepared = []
-    for f in files:  # validate everything before creating any document
+    for f in files:
         filename = sanitise_filename(f.filename)
         ext = os.path.splitext(filename)[1].lower()
         if ext not in SUPPORTED:
             raise _error(
                 400, "UNSUPPORTED_TYPE", f"{filename}: supported types are {sorted(SUPPORTED)}"
             )
-        data = await f.read(MAX_UPLOAD_BYTES + 1)
-        if len(data) > MAX_UPLOAD_BYTES:
-            raise _error(
-                413,
-                "FILE_TOO_LARGE",
-                f"{filename}: exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit",
-            )
-        if not data:
-            raise _error(400, "EMPTY_FILE", f"{filename}: file is empty")
-        prepared.append((filename, data))
+        prepared.append((filename, ext, f))
     os.makedirs(UPLOAD_DIR, exist_ok=True)
     created = []
-    for filename, data in prepared:
-        doc_id = db.create_document(filename, len(data))
-        with open(_stored_path(doc_id, filename), "wb") as fh:
-            fh.write(data)
-        background.add_task(run_job, doc_id, filename, data)
-        created.append({"id": doc_id, "filename": filename, "status": "queued"})
-    return {"documents": created}
+    for filename, ext, f in prepared:
+        doc_id = db.create_document(filename, 0)
+        path = _stored_path(doc_id, filename)
+        size, too_big = 0, False
+        with open(path, "wb") as fh:
+            while chunk := await f.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    too_big = True
+                    break
+                fh.write(chunk)
+        if too_big or size == 0:
+            os.unlink(path)
+            if len(prepared) == 1:  # single-file upload: hard error like before
+                db.delete_document(doc_id)
+                if too_big:
+                    raise _error(
+                        413,
+                        "FILE_TOO_LARGE",
+                        f"{filename}: exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit",
+                    )
+                raise _error(400, "EMPTY_FILE", f"{filename}: file is empty")
+            db.update_document(
+                doc_id,
+                status="failed",
+                size_bytes=size,
+                error="FILE_TOO_LARGE" if too_big else "EMPTY_FILE",
+            )
+            created.append({"id": doc_id, "filename": filename, "status": "failed"})
+            continue
+        db.update_document(doc_id, size_bytes=size)
+        created.append({"id": doc_id, "filename": filename, "status": "queued", "_ext": ext})
+    # Fast formats first so PDFs/spreadsheets don't wait behind slow OCR.
+    for item in sorted(
+        created, key=lambda c: c.get("_ext") in (".jpg", ".jpeg", ".png", ".tiff", ".tif")
+    ):
+        if item["status"] == "queued":
+            _executor.submit(run_job, item["id"], item["filename"])
+    for item in created:
+        item.pop("_ext", None)
+    return {"documents": created, "count": len(created)}
 
 
 @app.get(
@@ -330,6 +379,46 @@ def document(doc_id: str):
     return d
 
 
+_MEDIA_TYPES = {
+    ".pdf": "application/pdf",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".tiff": "image/tiff",
+    ".tif": "image/tiff",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".xls": "application/vnd.ms-excel",
+    ".csv": "text/csv",
+}
+
+
+@app.get(
+    "/documents/{doc_id}/original",
+    tags=["documents"],
+    dependencies=[Depends(require_api_key)],
+    summary="Serve the original uploaded file (inline preview/download)",
+)
+def original(doc_id: str):
+    d = db.get_document(doc_id)
+    if not d:
+        raise _error(404, "NOT_FOUND", "document not found")
+    # Path is built from the server-generated id + sanitised extension only;
+    # no user-controlled path segment reaches the filesystem.
+    path = _stored_path(doc_id, d["filename"])
+    if not os.path.exists(path):
+        legacy = os.path.join(UPLOAD_DIR, doc_id + "_" + d["filename"])
+        path = legacy if os.path.exists(legacy) else path
+    if not os.path.exists(path):
+        raise _error(410, "ORIGINAL_GONE", "original file no longer available")
+    ext = os.path.splitext(d["filename"])[1].lower()
+    return FileResponse(
+        path,
+        media_type=_MEDIA_TYPES.get(ext, "application/octet-stream"),
+        filename=d["filename"],
+        content_disposition_type="inline",
+    )
+
+
 @app.get(
     "/documents/{doc_id}/history",
     tags=["documents"],
@@ -351,8 +440,28 @@ CORRECTABLE = {
     "tax",
     "total",
     "currency",
+    "due_date",
+    "po_number",
+    "payment_terms",
+    "discount",
+    "shipping_charge",
+    "amount_paid",
+    "balance_due",
+    "supplier_address",
+    "customer_address",
+    "supplier_phone",
+    "supplier_email",
+    "tax_id",
 }
-NUMERIC_FIELDS = {"subtotal", "tax", "total"}
+NUMERIC_FIELDS = {
+    "subtotal",
+    "tax",
+    "total",
+    "discount",
+    "shipping_charge",
+    "amount_paid",
+    "balance_due",
+}
 
 
 class Correction(BaseModel):
@@ -429,65 +538,95 @@ def reprocess(doc_id: str, background: BackgroundTasks):
         path = legacy if os.path.exists(legacy) else path
     if not os.path.exists(path):
         raise _error(410, "ORIGINAL_GONE", "original file no longer available")
-    with open(path, "rb") as fh:
-        data = fh.read()
     db.update_document(doc_id, status="queued", error=None)
-    background.add_task(run_job, doc_id, d["filename"], data)
+    _executor.submit(run_job, doc_id, d["filename"])
     return {"id": doc_id, "status": "queued"}
+
+
+EXPORT_FIELDS = [
+    "invoice_number",
+    "invoice_date",
+    "due_date",
+    "po_number",
+    "supplier_name",
+    "supplier_address",
+    "supplier_phone",
+    "supplier_email",
+    "tax_id",
+    "customer_name",
+    "customer_address",
+    "subtotal",
+    "tax",
+    "discount",
+    "shipping_charge",
+    "total",
+    "amount_paid",
+    "balance_due",
+    "currency",
+    "payment_terms",
+]
+
+
+def _export_row(d: dict) -> dict:
+    r = d.get("result") or {}
+    row = {
+        "document_id": d["id"],
+        "filename": d["filename"],
+        "status": d["status"],
+        "manual_review": d["manual_review"],
+        "error": d.get("error"),
+    }
+    for f in EXPORT_FIELDS:
+        row[f] = r.get(f)
+    row["line_items"] = json.dumps(r.get("line_items") or [], ensure_ascii=False)
+    row["extra_fields"] = json.dumps(r.get("extra_fields") or {}, ensure_ascii=False)
+    row["validation_errors"] = ";".join(e["code"] for e in (d.get("errors") or []))
+    ai = d.get("ai_decision") or {}
+    row["ai_routing"] = (ai.get("routing") or {}).get("value")
+    row["ai_probability"] = (ai.get("routing") or {}).get("probability")
+    row["ai_agreement"] = (ai.get("routing") or {}).get("agreement")
+    row["ai_document_type"] = (ai.get("document_type") or {}).get("value")
+    row["extracted_text"] = d.get("extracted_text") or ""
+    return row
 
 
 @app.get(
     "/export",
     tags=["documents"],
     dependencies=[Depends(require_api_key)],
-    summary="Export completed results as JSON or CSV",
+    summary="Export ALL documents (every status) as JSON or CSV, streamed",
 )
 def export(format: str = Query("json", pattern="^(json|csv)$")):
-    docs = [d for d in db.list_documents(limit=5000) if d["status"] == "completed"]
-    rows = []
-    for d in docs:
-        r = d.get("result") or {}
-        rows.append(
-            {
-                "document_id": d["id"],
-                "filename": d["filename"],
-                "invoice_number": r.get("invoice_number"),
-                "invoice_date": r.get("invoice_date"),
-                "supplier_name": r.get("supplier_name"),
-                "customer_name": r.get("customer_name"),
-                "subtotal": r.get("subtotal"),
-                "tax": r.get("tax"),
-                "total": r.get("total"),
-                "currency": r.get("currency"),
-                "manual_review": d["manual_review"],
-                "validation_errors": [e["code"] for e in (d.get("errors") or [])],
-                "ai_routing": ((d.get("ai_decision") or {}).get("routing") or {}).get("value"),
-                "ai_probability": ((d.get("ai_decision") or {}).get("routing") or {}).get(
-                    "probability"
-                ),
-                "ai_agreement": ((d.get("ai_decision") or {}).get("routing") or {}).get(
-                    "agreement"
-                ),
-                "ai_document_type": ((d.get("ai_decision") or {}).get("document_type") or {}).get(
-                    "value"
-                ),
-            }
-        )
     if format == "json":
+        rows = [_export_row(d) for d in db.iter_documents()]
         return {"count": len(rows), "results": rows}
-    buf = io.StringIO()
-    writer = csv.DictWriter(
-        buf,
-        fieldnames=list(rows[0].keys())
-        if rows
-        else ["document_id", "filename", "invoice_number", "total"],
-    )
-    writer.writeheader()
-    for row in rows:
-        writer.writerow({**row, "validation_errors": ";".join(row["validation_errors"])})
-    return PlainTextResponse(
-        buf.getvalue(),
-        media_type="text/csv",
+
+    def stream():
+        buf = io.StringIO()
+        writer = None
+        yield "\ufeff"  # UTF-8 BOM so Excel renders Bangla correctly
+        for d in db.iter_documents():
+            row = _export_row(d)
+            if writer is None:
+                writer = csv.DictWriter(buf, fieldnames=list(row.keys()))
+                writer.writeheader()
+            writer.writerow(row)
+            yield buf.getvalue()
+            buf.seek(0)
+            buf.truncate(0)
+        if writer is None:  # no documents yet: still emit a header row
+            yield (
+                ",".join(
+                    _export_row(
+                        {"id": "", "filename": "", "status": "", "manual_review": False}
+                    ).keys()
+                )
+                + "\r\n"
+            )
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": "attachment; filename=invoice-results.csv"},
     )
 
