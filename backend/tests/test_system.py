@@ -2,6 +2,7 @@ import io
 import os
 import sys
 import tempfile
+import time
 
 os.environ["DATABASE_PATH"] = os.path.join(tempfile.mkdtemp(), "test.db")
 os.environ["UPLOAD_DIR"] = tempfile.mkdtemp()
@@ -197,6 +198,16 @@ def test_scanned_pdf_ocr():
 
 
 # --- API end-to-end ---
+def _wait(client, doc_id, timeout=60):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        d = client.get(f"/documents/{doc_id}").json()
+        if d["status"] in ("completed", "failed"):
+            return d
+        time.sleep(0.3)
+    raise AssertionError("document did not finish")
+
+
 @pytest.fixture(scope="module")
 def client():
     return TestClient(app)
@@ -227,7 +238,8 @@ def test_api_upload_status_result_search_correct(client):
     assert r.status_code == 202
     docs = r.json()["documents"]
     assert len(docs) == 2
-    first = client.get(f"/documents/{docs[0]['id']}").json()
+    first = _wait(client, docs[0]["id"])
+    _wait(client, docs[1]["id"])
     assert first["status"] == "completed" and first["result"]["total"] == 220.0
     assert client.get(f"/documents/{docs[0]['id']}/status").json()["status"] == "completed"
     kw = client.get("/search", params={"q": "Dhaka Traders"}).json()
@@ -243,7 +255,7 @@ def test_api_upload_status_result_search_correct(client):
 def test_api_failed_then_reprocess_and_404(client):
     r = client.post("/documents/upload", files=[("files", ("bad.pdf", b"junk", "application/pdf"))])
     doc_id = r.json()["documents"][0]["id"]
-    assert client.get(f"/documents/{doc_id}/status").json()["status"] == "failed"
+    assert _wait(client, doc_id)["status"] == "failed"
     assert client.post(f"/documents/{doc_id}/reprocess").status_code == 202
     assert client.get("/documents/nope").status_code == 404
     health = client.get("/health").json()

@@ -10,6 +10,7 @@ import logging
 import os
 import sys
 import tempfile
+import time
 
 os.environ.setdefault("DATABASE_PATH", os.path.join(tempfile.mkdtemp(), "test.db"))
 os.environ.setdefault("UPLOAD_DIR", tempfile.mkdtemp())
@@ -46,7 +47,13 @@ def upload_csv(text, name="inv.csv"):
     )
     assert r.status_code == 202, r.text
     doc_id = r.json()["documents"][0]["id"]
-    return client.get(f"/documents/{doc_id}").json()
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        doc = client.get(f"/documents/{doc_id}").json()
+        if doc["status"] in ("completed", "failed"):
+            return doc
+        time.sleep(0.3)
+    raise AssertionError("document did not finish")
 
 
 class StubBivia:

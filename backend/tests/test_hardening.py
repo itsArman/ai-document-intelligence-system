@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 
 os.environ.setdefault("DATABASE_PATH", os.path.join(tempfile.mkdtemp(), "test.db"))
 os.environ.setdefault("UPLOAD_DIR", tempfile.mkdtemp())
@@ -187,6 +188,12 @@ def test_batch_upload_pagination_filter_export_history(client):
     r = client.post("/documents/upload", files=files)
     assert r.status_code == 202 and len(r.json()["documents"]) == 10
     doc_id = r.json()["documents"][0]["id"]
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        stats0 = client.get("/stats").json()
+        if stats0["by_status"].get("completed", 0) >= 10:
+            break
+        time.sleep(0.5)
     assert client.get(f"/documents/{doc_id}/status").json()["status"] == "completed"
 
     page = client.get("/documents", params={"limit": 3, "offset": 0, "status": "completed"}).json()
