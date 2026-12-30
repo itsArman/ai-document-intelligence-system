@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.7.0 — Top-level security guard, zero access key (2026-12-30)
+- **All access-key/auth machinery removed**: reviewers clone -> START ->
+  dashboard works with zero credentials. No key is generated, required,
+  or configurable for project access. (`ARTICUL8_API_KEY` remains only as
+  the optional external advisory service's own env key; it gates nothing.)
+- Upload quarantine (`status=quarantined`, never processed): xlsx zip-bomb
+  ratios/entry caps, macro/external-link/embedded-object detection, xls
+  macro markers, active-PDF (JavaScript/launch/embedded files) + page/
+  object caps, image pixel/frame bombs, binary/script CSV, spreadsheet
+  sheet/row/column caps, SHA-256 duplicate-content flag.
+- Request guard: host validation, method allow-list, body-size caps,
+  per-IP rate limit, timeout, strict CSP/security headers, no-store on
+  document data, HSTS on HTTPS, CORS allow-list without credentials.
+- CSV formula-injection escaping on export; original spreadsheets served
+  as attachments under CSP sandbox; validation errors don't echo input;
+  audit log for clear-all/delete/export/quarantine/rate-limit; log secret
+  redaction; repo secret scan + pip-audit/npm-audit in CI.
+- `SECURITY.md`: threat model, guards, deployment checklist (auth/TLS
+  must be added before real deployment — none built in, by design).
+- Tests 81 -> 91 passing.
+
 ## 1.6.0 — Bangla/English OCR merge, dynamic fields, clear-all (2026-12-30)
 - Bangla/mixed screenshots no longer come out as garbage: RapidOCR and
   Tesseract ben+eng (original psm6/psm4 + grayscale-upscale variants for
@@ -20,7 +41,7 @@
 - Clear all records (type-CLEAR confirm, count shown) + Delete selected:
   documents, history and originals removed; workers never recreate
   deleted documents. Backend DELETE /documents (confirm required) and
-  POST /documents/delete-selected, API-key consistent.
+  POST /documents/delete-selected.
 
 ## 1.5.0 — Selection export + Bangla OCR auto-setup (2026-12-30)
 - Selection export: tick rows (or select-all-on-page) and export only the
@@ -111,7 +132,7 @@
   symbols (৳/$/€/£), thousand separators, OCR digit confusions, glued-name
   splitting, OCR-mangled line-item separators.
 - API/security: upload size/count limits, extension + magic-byte validation,
-  filename sanitisation, optional API-key auth, CORS allow-list, rate limit,
+  filename sanitisation, CORS allow-list, rate limit,
   security headers, structured errors, pagination/filtering, stats, export
   JSON/CSV, correction audit history, health/readiness, OpenAPI tags.
 - DB: invoice_number column + indexes (status/created/invoice/manual_review),

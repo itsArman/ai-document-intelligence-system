@@ -134,7 +134,7 @@ allows alternatives with explanation:
   OCR is CPU-bound, so scale worker replicas horizontally.
 - Database: PostgreSQL (schema already compatible), pgvector for embeddings.
 - Storage: object storage (S3/MinIO) for originals instead of local disk.
-- API: run behind a reverse proxy with TLS; enable `API_KEY` (or real auth),
+- API: run behind a reverse proxy with TLS; add real auth (none is built in, by design for assessment review),
   keep rate limiting, add per-tenant isolation if multi-company.
 - A 1000-page **digital** PDF processes page-by-page in well under a second
   (measured, `evaluation/large_pdf_report.json`). A 1000-page **scanned** PDF

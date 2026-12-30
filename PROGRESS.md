@@ -2,7 +2,7 @@
 
 ## Verified done
 - [x] Backend FastAPI+SQLite, Tasks 1-7 (upload/process/extract/validate/API/search/UI/tests)
-- [x] **55 pytest tests passing** (incl. degraded OCR variants, security,
+- [x] **91 pytest tests passing** (incl. degraded OCR variants, security,
       pagination/export/history, batch upload, large PDF, Articul8 advisory
       layer + local-LLM guardrails, all mocked)
 - [x] Evaluation: 20 synthetic invoices, 20/20 success, 99.37% field accuracy
@@ -15,10 +15,15 @@
       (`evaluation/large_pdf_report.json`)
 - [x] Multi-pass OCR (CLAHE/sharpen, deskew, threshold, denoise, rotations,
       inversion) with scored pass selection recorded in metadata
-- [x] API hardening: size/count limits, magic-byte sniffing, filename
-      sanitisation, optional API-key auth, CORS allow-list, rate limit,
-      security headers, structured errors, pagination/filters, stats,
-      export JSON/CSV, correction audit history, health/ready
+- [x] Security guard layer (1.7.0): **no access key/auth at all by
+      design** (reviewer zero-credential run; auth/TLS are deployment
+      additions, see SECURITY.md); upload quarantine (zip-bomb/macro/
+      active-PDF/image-bomb), host validation, strict CSP/headers, CORS
+      allow-list, rate limit, size/timeout caps, CSV formula escaping,
+      audit log, secret scan + pip-audit/npm-audit in CI. pip-audit
+      locally: 1 known Pillow CVE-2026-137940 (ImageMath, unused here, no
+      fix released; ignored in CI with justification). npm audit could
+      not run on this host (registry policy 403); CI runs it.
 - [x] DB indexes + invoice_number migration; processing history verified
 - [x] Frontend dashboard (stats, filters, badges, confidence/source,
       correction, history, export, responsive/a11y basics); build passes

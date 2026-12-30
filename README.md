@@ -67,11 +67,14 @@ brief; full rationale table in `docs_architecture.md`.
   Scale-up: Redis/BullMQ or Celery (documented).
 - **Search:** keyword + semantic via TF-IDF cosine similarity.
   Scale-up: vector DB (pgvector/Qdrant).
-- **Security:** extension allow-list + magic-byte sniffing, per-file size and
-  per-request count limits, filename sanitisation (stored by document id),
-  optional `X-API-Key` auth via `API_KEY` env (off by default for demo),
-  CORS allow-list via env, per-IP rate limit, security headers, structured
-  errors with no stack traces, correction audit history. See `.env.example`.
+- **Security guard (no access key, by design):** reviewers run this with
+  zero credentials — there is no auth/key machinery to configure. Always-on
+  guards: upload quarantine (zip-bomb/macro/active-PDF/image-bomb),
+  extension + magic-byte checks, host validation, strict CSP/security
+  headers, CORS allow-list, per-IP rate limit, request size/timeout caps,
+  CSV formula-injection escaping, audit log, secret scan + dependency
+  audit in CI. Full threat model + deployment checklist: `SECURITY.md`.
+  Add auth/TLS before any real deployment.
 
 ## Setup (fresh clone → running)
 
@@ -138,9 +141,11 @@ Sample files: binary samples (PNG/XLSX) are regenerated after cloning with
 `python samples/generate_samples.py`.
 
 Optional configuration: copy `.env.example` values into your shell
-(`API_KEY`, `CORS_ORIGINS`, `MAX_UPLOAD_MB`, `LLM_FALLBACK`,
-`ARTICUL8_API_KEY`, …). If you set `API_KEY`, also set `VITE_API_KEY` to
-the same value for the frontend.
+(`CORS_ORIGINS`, `ALLOWED_HOSTS`, `MAX_UPLOAD_MB`, `LLM_FALLBACK`,
+`ARTICUL8_API_KEY`, …). None of it is required to run or review the
+project — there is no access key to set. (`ARTICUL8_API_KEY` only
+enables the optional external Articul8 advisory service; it does not
+gate this project.)
 
 Optional free local LLM (Ollama — no paid API, no key):
 ```bash
@@ -261,7 +266,8 @@ uploads in `backend/uploads/` (`UPLOAD_DIR`). Schema, ERD and indexes:
 ## Troubleshooting
 - **OCR_UNAVAILABLE** — reinstall deps: `.venv/bin/pip install -r backend/requirements.txt`;
   check `GET /health` → `ocr_engine`.
-- **401 UNAUTHORIZED** — `API_KEY` is set; send `X-API-Key` (frontend: `VITE_API_KEY`).
+- **400 BAD_HOST** — accessing via a hostname/IP not in `ALLOWED_HOSTS`; add it there (see `SECURITY.md`).
+- **Quarantined document** — upload guard flagged it (macro/zip-bomb/active PDF/image bomb); see its error code.
 - **413 FILE_TOO_LARGE / 400 UNSUPPORTED_TYPE** — see limits in `.env.example`.
 - **Frontend cannot reach API** — backend must run on :8000 (Vite proxies `/api`).
 - **Slow first OCR** — ONNX models load on first use (~seconds); degraded

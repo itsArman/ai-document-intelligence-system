@@ -10,3 +10,5 @@ backend/uploads/
 # downloaded by run.py for Bangla OCR (ben+eng traineddata)
 tessdata/*.traineddata
 tessdata/*.part
+*.db-shm
+*.db-wal

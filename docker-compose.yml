@@ -10,7 +10,8 @@ services:
     ports:
       - "8000:8000"
     environment:
-      # API_KEY: "change-me"   # uncomment to enable X-API-Key auth
+      # No access key/auth by design (see SECURITY.md); do not expose publicly.
+      ALLOWED_HOSTS: "localhost,127.0.0.1,backend"
       CORS_ORIGINS: "http://localhost:5173"
       # Optional advisory AI (Articul8 Bivia choice API). Pass your own key
       # via shell env; never commit it:  ARTICUL8_API_KEY=... docker compose up

@@ -1,0 +1,95 @@
+# Security
+
+## Design stance: no access key, on purpose
+
+This is an assessment project. **There is intentionally no authentication
+or access key anywhere in the project** — a reviewer clones the repo,
+runs `START.bat` / `./start.sh`, and the dashboard works with zero
+credentials and zero setup hassle. Do not expose this stack to the
+internet as-is.
+
+Before any real deployment the operator **must** add, at minimum:
+
+- Authentication + authorisation (user accounts / SSO / reverse-proxy
+  auth) — there is no user model, RBAC, or session handling here.
+- TLS (HTTPS) via a reverse proxy; HSTS is emitted when the app sees an
+  HTTPS request/`X-Forwarded-Proto: https` with `TRUST_PROXY=1`.
+- Network restriction (bind localhost / private network, firewall),
+  `ALLOWED_HOSTS` set to the real hostname, `CORS_ORIGINS` narrowed.
+- Backups, log shipping, and dependency-update automation.
+
+The one credential-shaped setting that exists is `ARTICUL8_API_KEY`: an
+optional key for the external Articul8 Bivia advisory service. It is
+**not** project access control, is off unless the operator sets it, is
+read from the environment only, is never committed/logged, and only a
+compact feature summary (never raw document text) is sent to that
+service. It does not gate viewing or running this project.
+
+## Threat model (assessment scope)
+
+Assets: uploaded documents, extracted text/fields, the SQLite database.
+Adversaries considered: malicious/corrupt uploads (zip bombs, macros,
+active PDFs, image bombs), spreadsheet formula injection via exported
+CSV, XSS through extracted text/filenames, path traversal, DNS
+rebinding (host header), request flooding, secret leakage through logs
+or the repo. Out of scope: authenticated-user attacks (no users),
+internet-facing hardening beyond the checklist above, and any claim of
+being "unhackable" — no such claim is made.
+
+## Guards that are always on
+
+- **Upload quarantine** (`status=quarantined`, never processed):
+  extension allow-list + magic-byte sniffing; xlsx zip entry-count /
+  uncompressed-size / decompression-ratio caps, traversal entry names,
+  VBA macro / external-link / embedded OLE-ActiveX detection; legacy
+  xls macro markers; PDF page/object caps, JavaScript/launch actions,
+  embedded files; image pixel/frame caps checked from the header
+  before decoding; binary/script CSV rejection; spreadsheet
+  sheet/row/column caps. SHA-256 content hash stored; duplicate
+  content flagged in processing metadata.
+- **Request guard middleware**: host-header validation
+  (`ALLOWED_HOSTS`), method allow-list, request-body size caps,
+  per-IP rate limit (`RATE_LIMIT_PER_MINUTE`, upload exempt so a
+  2000-file batch works), request timeout (upload/export exempt),
+  `X-Forwarded-For` honoured only with `TRUST_PROXY=1`.
+- **Response headers**: deny-all CSP for API JSON (`default-src 'none';
+  sandbox; frame-ancestors 'none'`), CSP sandbox on original-file
+  preview, `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy:
+  no-referrer`, `Permissions-Policy` denying camera/mic/geo/payment/
+  usb, COOP/CORP, `Cache-Control: no-store` on document data, HSTS on
+  HTTPS. CORS is an explicit allow-list, no credentials, no wildcard.
+- **Injection/XSS**: parameterised SQL everywhere (column allow-list
+  for dynamic updates), React text rendering only (no
+  `dangerouslySetInnerHTML`), extracted text shown as text, original
+  spreadsheets/CSV served as attachments (PDF/images inline under CSP
+  sandbox), CSV export formula-injection escaping (`= + - @` prefixed
+  cells are neutralised), validation errors never echo submitted input,
+  unhandled errors return a generic code with no stack trace.
+- **Audit log**: clear-all, delete-selected, exports, quarantines and
+  rate-limit hits are recorded (event/IP/counts only — never document
+  content or secrets) in the `audit_log` table.
+- **Secrets hygiene**: log redaction filter scrubs configured secret
+  values and key-shaped strings; `.env` is gitignored; `.env.example`
+  holds placeholders only; `scripts/security_scan.py` runs in CI.
+- **Dependency guard**: CI runs `pip-audit` (backend), `npm audit`
+  (frontend) and the secret scan. Local results are reported honestly
+  in PROGRESS.md; an audit tool finding nothing today is not a
+  guarantee about tomorrow.
+
+## Deployment checklist
+
+1. Reverse proxy with TLS + authentication in front; app bound to
+   localhost/private interface only.
+2. `ALLOWED_HOSTS=<your-host>`, `CORS_ORIGINS=<your-frontend-origin>`,
+   `TRUST_PROXY=1` only if the proxy strips/sets `X-Forwarded-For`.
+3. Lower `MAX_UPLOAD_MB` / `MAX_FILES_PER_UPLOAD` / rate limits to the
+   real workload; keep quarantine caps.
+4. Move SQLite/uploads to managed storage with backups; rotate any
+   external-service key (`ARTICUL8_API_KEY`) on exposure.
+5. Keep dependencies patched; watch pip-audit/npm audit output in CI.
+
+## Responsible disclosure
+
+Assessment context: report issues to the repository owner via GitHub
+(private vulnerability reporting if enabled, otherwise an issue without
+exploit details). No bounty is offered.
