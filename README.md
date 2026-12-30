@@ -228,6 +228,16 @@ uploads in `backend/uploads/` (`UPLOAD_DIR`). Schema, ERD and indexes:
 - **Fields:** invoice number/date, due date, PO number, supplier/customer
   (+ address, phone, email, tax id), subtotal, tax, discount, shipping,
   total, amount paid, balance due, currency, payment terms, line items.
+  **Line items with names** are parsed from pipe rows
+  (`Widget A | 2 | 50.00 | 100.00`), `name x qty @ price = amount`,
+  plain table rows (`Widget A 2 500.00 1000.00`, serial numbers,
+  currency/thousand separators, whole-number prices), rows under a
+  detected English/Bangla table header (Description/Quantity/Unit
+  Price/Amount, পণ্যের নাম/পরিমাণ/দর/মোট — spreadsheet item tables keep
+  their column meaning), and name+amount rows inside an item block.
+  The block stops at subtotal/total/tax summary lines; missing
+  qty/price stay null. Names show in the detail table and in the
+  export `item_names` column (plus full `line_items` JSON).
   **Dynamic schema:** a document keeps however many fields it actually
   has — every other label/value pair (colon or screenshot-style, Bangla
   labels preserved, e.g. ব্যাংক, মোবাইল নম্বর) becomes its own field in
@@ -244,7 +254,7 @@ uploads in `backend/uploads/` (`UPLOAD_DIR`). Schema, ERD and indexes:
   day-first (BD convention) unless a part cannot be a month/day.
 - **Export:** one click exports **all** documents (every status) to a
   single CSV (UTF-8 BOM for Excel/Bangla) or JSON, streamed row by row:
-  all fields, line items, extra fields, validation errors, AI decision,
+  all fields, item names + line items, extra fields, validation errors, AI decision,
   and the full `extracted_text`. Or tick rows (select-all-on-page
   included; selection survives pagination/polling) and **Export
   selected** — `GET /export?format=csv&ids=id1,id2`, max 5000 ids,

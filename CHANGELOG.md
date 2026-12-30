@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.8.0 — Line-item names actually extracted (2026-12-30)
+- Root cause: the parser only knew pipe rows and `qty x price = amount`
+  with 2-decimal prices and Latin-only names. The common
+  `name x qty @ price = amount` layout (the whole 2000-document
+  dataset), plain table rows, whole-number prices, serial numbers and
+  Bangla item names were all missed — item names almost never appeared.
+- Now parsed: pipe/OCR-separator rows, `x qty @ price = amount`,
+  `qty x price = amount`, plain space/tab table rows (serial, currency,
+  thousand separators), rows under a detected English/Bangla table
+  header (header fixes qty/price/amount columns; name+qty+amount and
+  name+amount rows accepted inside the block), Bangla names/digits.
+  Block stops at subtotal/total/tax/discount/shipping summary lines;
+  a lone qty of 1 is no longer mistaken for an OCR pipe; label/date
+  lines never become items. Missing qty/price stay null.
+- Spreadsheet pipeline: item-table header rows (Description/Quantity/
+  Unit Price/Amount, পণ্যের নাম/পরিমাণ/দর/মোট) keep their column
+  meaning and emit canonical item rows instead of flattened
+  "Name: qty" label lines; item rows no longer duplicate as dynamic
+  extra fields.
+- Export gains a readable `item_names` column ("Mouse H; Desk Lamp W")
+  alongside the full `line_items` JSON; detail table already showed
+  names once extracted. Validation sum/math checks unchanged.
+- Measured on a stratified clean sample of the 2000-document dataset
+  (66 docs, 158 ground-truth items, exact name match): **2.5% -> 77.8%**
+  of item names; xlsx/pdf_digital/csv/xls **100%**, OCR formats
+  partial (jpg 43.8%, png 76.9%, tiff 50.0%, pdf_scan 46.2% — degraded
+  scans misread/glue names, e.g. "WidgetQ", "Cleaning Kit 1").
+- Tests 91 -> 100 passing; frontend build passes; ruff clean.
+
 ## 1.7.0 — Top-level security guard, zero access key (2026-12-30)
 - **All access-key/auth machinery removed**: reviewers clone -> START ->
   dashboard works with zero credentials. No key is generated, required,
