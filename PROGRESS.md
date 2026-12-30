@@ -54,6 +54,9 @@
 - [x] Manual-review popup with original preview + problem sections,
       in-place fix auto-clears flag; original-file endpoint
 - [x] Tests 55 -> 62 passing; frontend build passes; ruff clean
+- [x] Easy setup mode: clone -> START.bat/./start.sh -> installs +
+      starts + opens dashboard (run.py launcher, Python 3.12 detection,
+      npm.cmd, Tesseract check, fast re-runs); verified from fresh copy
 
 ## Provided but untested (honest)
 - [ ] Docker + docker-compose (no Docker on dev host; YAML validated)

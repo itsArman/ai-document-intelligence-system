@@ -74,6 +74,32 @@ brief; full rationale table in `docs_architecture.md`.
   errors with no stack traces, correction audit history. See `.env.example`.
 
 ## Setup (fresh clone → running)
+
+### Easy setup (recommended) — clone, one run, done
+```bash
+git clone https://github.com/itsArman/ai-document-intelligence-system.git
+cd ai-document-intelligence-system
+# Windows: double-click START.bat      Linux/Mac: ./start.sh
+```
+That single run does everything: finds Python 3.12, creates `.venv`,
+installs backend + frontend packages, starts backend (:8000) and
+frontend (:5173), waits until healthy, and opens the dashboard at
+http://localhost:5173. Ctrl+C stops both. Re-running START is fast —
+installed packages are detected and skipped, it just starts.
+Prerequisites: Python **3.12** and Node 22+ already on the machine
+(the launcher checks and prints the exact install command if missing;
+it never silently uses the wrong Python). Optional Tesseract with
+Bengali data enables Bangla OCR — the launcher checks and prints
+install guidance, and runs fine without it.
+Troubleshooting: Python 3.13+ cannot install the OCR library
+(rapidocr-onnxruntime has no wheel) — install 3.12 alongside, e.g.
+Windows `winget install -e --id Python.Python.3.12`; PowerShell
+"scripts disabled" is avoided by using `npm.cmd`; if a port is already
+in use, close the old backend/frontend window and run START again.
+Flags: `START.bat --setup-only` / `./start.sh --no-browser`
+(also `--backend-only`, `--frontend-only`).
+
+### Manual setup
 Prerequisites: Python 3.12 exactly (3.13+ has no rapidocr-onnxruntime wheel;
 verified failure on Python 3.15), Node 22. On Windows with a newer Python,
 install 3.12 alongside and create the venv with `py -3.12 -m venv .venv`. Installing the pinned pip/npm

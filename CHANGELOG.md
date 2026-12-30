@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.4.0 — Easy setup mode (2026-12-30)
+- One run after clone installs and starts everything: Windows
+  double-click `START.bat`, Linux/Mac `./start.sh`, shared stdlib-only
+  `run.py` launcher. Finds Python 3.12 exactly (re-execs under it,
+  clear install help when missing), creates `.venv`, pip + npm installs
+  skipped when already present (fast re-runs), `npm.cmd` on Windows to
+  avoid PowerShell execution-policy blocks, optional Tesseract/Bangla
+  check with guidance, port-in-use messages, health wait, browser
+  auto-open, Ctrl+C stops both. Flags: --setup-only/--no-browser/
+  --backend-only/--frontend-only.
+
 ## 1.3.0 — Bangla OCR, more fields, 2000-file batches, review popup (2026-12-30)
 - Bangla: label synonyms + digit conversion + টাকা->BDT in extraction;
   optional Tesseract `ben+eng` OCR pass when English OCR is weak
