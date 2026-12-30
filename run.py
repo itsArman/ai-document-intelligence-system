@@ -175,6 +175,33 @@ def ensure_backend_deps(vpy: Path) -> None:
         subprocess.run([str(vpy), "-m", "pip", "install", "-r", str(req)], check=True)
 
 
+def ensure_embeddings(vpy: Path) -> None:
+    """Real semantic-search embeddings (fastembed) installed by default.
+
+    Only the package is installed here; the ~130 MB model downloads
+    lazily on the first semantic search (backend reports the status in
+    /health). Failure never blocks startup — search falls back to
+    TF-IDF, labelled as such. Opt out with SKIP_EMBEDDINGS=1.
+    """
+    if os.environ.get("SKIP_EMBEDDINGS") == "1" or os.environ.get("EMBEDDINGS") == "off":
+        say("Semantic embeddings skip করা হইছে (TF-IDF fallback)", "Embeddings skipped (TF-IDF)")
+        return
+    probe = subprocess.run([str(vpy), "-c", "import fastembed"], capture_output=True)
+    if probe.returncode == 0:
+        say("Semantic embeddings ready (model প্রথম search-এ নামবে)", "Embeddings ready (lazy model)")
+        return
+    say(
+        "Semantic search-এর জন্য fastembed install হইতেছে",
+        "Installing fastembed for real semantic search (one-time)",
+    )
+    result = subprocess.run([str(vpy), "-m", "pip", "install", "fastembed==0.10.0"])
+    if result.returncode != 0:
+        say(
+            "fastembed install হয় নাই — semantic search TF-IDF fallback-এ চলবে",
+            "fastembed install failed — semantic search uses labelled TF-IDF fallback",
+        )
+
+
 def ensure_frontend_deps() -> None:
     if (ROOT / "frontend" / "node_modules" / "vite").exists():
         say("Frontend package আগেই install করা আছে", "Frontend packages already installed")
@@ -440,6 +467,7 @@ def setup() -> tuple[Path, dict[str, str]]:
         raise SystemExit(python_missing_help())
     vpy = ensure_venv(py312)
     ensure_backend_deps(vpy)
+    ensure_embeddings(vpy)
     ensure_frontend_deps()
     bangla_env = ensure_bangla_ocr()
     llm_env = ensure_local_llm()

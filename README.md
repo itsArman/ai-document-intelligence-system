@@ -29,9 +29,14 @@ uncertain records are flagged `MANUAL_REVIEW_REQUIRED`.**
   (`evaluation/expanded_report.json`).
 - **Scanned PDF:** 20-page image-only PDF (one invoice/page) → 20 records,
   no failed pages; page-wise parallel OCR (balanced, 2 at a time)
-  **37.2 s vs 46.9 s serial (1.26×)** on this host; 1000-page figure
-  (~31 min) is a labelled linear extrapolation, not a measured run
-  (`evaluation/scanned_pdf_report.json`).
+  **37.2 s vs 46.9 s serial (1.26×)** on this host. A real compressed
+  **1000-page scanned PDF was also measured end-to-end** (grayscale JPEG,
+  ~95 KB/page, 97 MB total — inside the 200 MB upload limit, which holds
+  ~2,100 pages at this density): **1000 records, 0 failed pages, invoice
+  number and total exact on 1000/1000 pages**, 81 minutes pipeline time
+  on a shared loaded 4-vCPU host (0.206 pages/s; a loaded-host floor,
+  not a dedicated-machine figure) (`evaluation/scanned_pdf_report.json`,
+  `measured_1000_page_run`; rerun `evaluation/scanned_1000_benchmark.py`).
 - **Free local LLM extraction (live, synthetic free-form set):** rules-only
   field accuracy **35.42%** → rules + Ollama `qwen2.5:1.5b` **95.83%**
   (6 paragraph/email-style invoices, 8 fields each); ~7.6–9.3 s/document
@@ -89,7 +94,10 @@ brief; full rationale table in `docs_architecture.md`.
   fields (label-less invoices), with source-text grounding verification —
   ungrounded values are rejected, rule values are never overwritten.
   No Ollama/model → rules-only, stated honestly in `/health` and the
-  dashboard; never faked. No paid API, no key.
+  dashboard; never faked. No paid API, no key. **Plainly: label-less /
+  free-form invoices need the local LLM active** — without Ollama their
+  main fields stay null and the document is flagged for manual review
+  by design (nothing is invented).
 - **Validation:** missing fields, invalid numerics, duplicate invoice
   numbers, subtotal+tax vs total, line-item sums and per-item math, plus
   PDF-PDF / PDF-Excel cross-verification by invoice number.
@@ -97,15 +105,22 @@ brief; full rationale table in `docs_architecture.md`.
   `jobs` table, so queued/processing work **survives a restart**
   (recovered on startup). Redis/RQ is an optional scale-out profile
   (`QUEUE_BACKEND=rq`, `docker compose --profile scale`).
-- **Search:** keyword + semantic. With the optional `fastembed` package
-  installed, documents get real local embeddings
-  (`BAAI/bge-small-en-v1.5`, 384-dim, lazy download) and semantic search
-  ranks by embedding cosine; without it, TF-IDF lexical fallback is used
-  and labelled `semantic_tfidf` in API/UI — never presented as embeddings.
+- **Search:** keyword + semantic. Easy setup installs `fastembed` **by
+  default** (`SKIP_EMBEDDINGS=1` opts out), so documents get real local
+  embeddings (`BAAI/bge-small-en-v1.5`, 384-dim; the ~130 MB model
+  downloads lazily on the first semantic search, status in `/health`)
+  and semantic search ranks by embedding cosine. If the package/model
+  is unavailable, TF-IDF lexical fallback is used and labelled
+  `semantic_tfidf` in API/UI — never presented as embeddings.
 - **Large scanned PDFs:** page-wise parallel OCR bounded by performance
-  mode, persisted progress (`pages_done/pages_total/failed_pages` in
-  status + dashboard), per-page text cache so reprocess **resumes**
-  finished pages and retries only failed/missing ones.
+  mode, pages streamed render→OCR→release with a bounded number in
+  flight (never all rendered pages in RAM), persisted progress
+  (`pages_done/pages_total/failed_pages` in status + dashboard),
+  per-page text cache so reprocess **resumes** finished pages and
+  retries only failed/missing ones. Density note: at ~95 KB/page
+  (150 dpi grayscale JPEG) a 1000-page scan is ~97 MB and fits the
+  200 MB upload limit (~2,100 pages); uncompressed/high-dpi scans hit
+  the size limit far sooner — compress before upload.
 - **Security guard (no access key by default):** reviewers run this with
   zero credentials. Optional `AUTH_ENABLED=1` + `AUTH_API_KEY` adds an
   API-key check for real deployments; it is off unless the operator
@@ -207,9 +222,12 @@ text (grounded), the LLM never overwrites a rule-extracted value
 0.60 confidence and still pass validation math. Timeout/unavailable
 degrades gracefully. See `evaluation/llm_fallback_report.json`.
 
-Docker (provided, **untested on the development host** — no Docker there):
+Docker (provided, **not live-tested** — no Docker on the development
+host; compose files are reviewed/unit-checked only):
 `docker compose up --build` → frontend http://localhost:5173, API :8000.
-Scale-out profile (PostgreSQL + Redis + RQ worker):
+Scale-out profile (PostgreSQL + Redis + RQ worker — likewise
+**not live-tested** against real servers here; code paths are
+unit-tested with fakes):
 `docker compose --profile scale up --build` with `DATABASE_URL` and
 `QUEUE_BACKEND=rq` set on the backend (see `docker-compose.yml`).
 
@@ -237,6 +255,7 @@ Errors are structured: `{"detail": {"code": "UNSUPPORTED_TYPE", "message": …}}
 cd backend && ../.venv/bin/python -m pytest tests/ -q
 cd .. && .venv/bin/python evaluation/run_evaluation.py          # labelled set
 .venv/bin/python evaluation/expanded_evaluation.py              # per-category set
+.venv/bin/python evaluation/realistic_evaluation.py             # mobile-photo simulations (35/35 fields, synthetic)
 .venv/bin/python evaluation/scanned_pdf_benchmark.py            # 20-page scanned PDF
 .venv/bin/python evaluation/ocr_robustness.py                   # degraded scans
 .venv/bin/python evaluation/large_pdf_benchmark.py              # 1000-page PDF
@@ -363,13 +382,16 @@ parts and `embedding_json`), `jobs` (persistent queue), `page_cache`
   evidence; two totals with no numbers flag `POSSIBLE_MULTI_INVOICE`.
 - Default SQLite + DB job queue handle 2000-file batches on one host;
   multi-host scale uses the optional PostgreSQL + Redis/RQ profile
-  (implemented, Docker-untested here). A 1000-page **scanned** PDF is
-  extrapolated (~31 min at balanced on this host), not measured.
-- Docker/compose is provided but **untested** (no Docker on the
-  development host). PostgreSQL/RQ code paths are unit-tested with
-  fakes, not against live servers here.
-- Frontend build passes and the API was smoke-tested live, but the UI was
-  **not screenshot-checked** (no browser on the development host).
+  (implemented, Docker-untested here). A compressed 1000-page
+  **scanned** PDF is measured (81 min on a shared loaded host, 0 failed
+  pages — see above); throughput on a dedicated machine is unmeasured,
+  and uncompressed scans hit the 200 MB upload limit much sooner.
+- Docker/compose, PostgreSQL and Redis/RQ are provided but **not
+  live-tested** (no Docker/live servers on the development host);
+  their code paths are unit-tested with fakes only. Treat the
+  scale-out profile as implemented-but-unproven until run live.
+- Frontend build passes; the UI was screenshot-checked headlessly for
+  the walkthrough (`WALKTHROUGH.md`), not in a headed desktop browser.
 - Auth is a single optional API key, not user accounts/roles; put the API
   behind TLS/a reverse proxy for any real deployment.
 - Articul8 Bivia is advisory only and was live-verified on 6 synthetic

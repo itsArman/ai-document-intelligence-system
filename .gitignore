@@ -12,3 +12,6 @@ tessdata/*.traineddata
 tessdata/*.part
 *.db-shm
 *.db-wal
+
+# benchmark checkpoint (regenerated during runs)
+evaluation/scanned_1000_progress.json

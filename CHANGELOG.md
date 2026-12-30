@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.1.0 — Re-review follow-ups (2026-12-31)
+- Semantic embeddings by default: easy setup installs fastembed
+  (`SKIP_EMBEDDINGS=1` opts out), model downloads lazily on first
+  semantic search, status in `/health`; TF-IDF fallback stays labelled.
+  Verified end-to-end: synonym query "automobile repair bill" ranks the
+  car-service invoice first (0.7234) where keyword search finds nothing.
+- README honesty: Docker/PostgreSQL/Redis-RQ marked not live-tested
+  (unit/compose only); label-less invoices plainly require the local
+  LLM active, otherwise nulls + manual review by design.
+- Realistic mobile-photo evaluation: 5 synthetic cases (perspective,
+  shadow, glare, crumple, low-light) — 35/35 fields
+  (`evaluation/realistic_report.json`; images not committed).
+- Large scanned PDF: page rendering now streams into the OCR pool with
+  a bounded number in flight (render-all-first peaked >2.5 GB RSS and
+  OOM-killed at page 30/1000 on a shared host).
+- Walkthrough video recorded from the real dashboard (see
+  `WALKTHROUGH.md`); updated CV + portfolio pack prepared.
+- Real 1000-page compressed scanned-PDF benchmark measured (not
+  extrapolated): 97 MB at ~95 KB/page, 1000 records, 0 failed pages,
+  invoice number + total exact 1000/1000, 81 min on a shared loaded
+  4-vCPU host (`evaluation/scanned_pdf_report.json`).
+
 ## 2.0.0 — External-review fixes + upgrades (2026-12-30)
 Reproduced first, then fixed (each with tests):
 - Multi-invoice files: 3-invoice PDF previously yielded 1 record, rest
