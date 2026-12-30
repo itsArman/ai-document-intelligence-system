@@ -378,6 +378,62 @@ def wait_healthy(url: str, timeout: float = 120.0) -> bool:
     return False
 
 
+def ensure_local_llm(interactive: bool = True) -> dict[str, str]:
+    """Optional free local LLM (Ollama) for label-less invoices.
+
+    Never blocks the no-hassle start: if Ollama is absent we just print
+    how to enable it. If Ollama exists but the model is missing, offer
+    the one-time ~1 GB pull (interactive prompt, or INSTALL_LOCAL_LLM=1;
+    SKIP_LOCAL_LLM=1 silences). Backend auto-detects it at runtime.
+    """
+    model = os.environ.get("OLLAMA_MODEL", "qwen2.5:1.5b")
+    if os.environ.get("SKIP_LOCAL_LLM") == "1" or os.environ.get("LLM_MODE") == "off":
+        return {}
+    exe = shutil.which("ollama")
+    if not exe:
+        say(
+            "Local LLM (Ollama) নাই — label-ছাড়া invoice-এ rules-only চলবে। "
+            "চাইলে ollama.com থাইকা install কইরা আবার START দাও",
+            "Local LLM (Ollama) not found — rules-only extraction. "
+            "Install from ollama.com and restart to enable label-less invoices",
+        )
+        return {}
+    try:
+        out = subprocess.run([exe, "list"], capture_output=True, text=True, timeout=20)
+        have = model.split(":")[0] in (out.stdout or "")
+    except Exception:
+        have = False
+    if have:
+        say(f"Local LLM ready ({model})", f"Local LLM ready ({model})")
+        return {"LLM_MODE": "auto"}
+    want = os.environ.get("INSTALL_LOCAL_LLM") == "1"
+    if not want and interactive and sys.stdin.isatty():
+        try:
+            ans = (
+                input(
+                    f"Ollama আছে, model {model} (~1 GB) download করবো? [y/N] "
+                    f"/ Pull local LLM model {model}? [y/N] "
+                )
+                .strip()
+                .lower()
+            )
+            want = ans in ("y", "yes")
+        except EOFError:
+            want = False
+    if want:
+        say(f"Model download হইতেছে ({model})…", f"Pulling model {model} (one-time)…")
+        try:
+            subprocess.run([exe, "pull", model], timeout=1800)
+        except Exception:
+            say("Model download হয় নাই, rules-only চলবে", "Model pull failed; continuing rules-only")
+    else:
+        say(
+            f"Local LLM model নাই — পরে চাইলে: ollama pull {model}",
+            f"Local LLM model missing — enable later with: ollama pull {model}",
+        )
+    return {"LLM_MODE": "auto"}
+
+
 def setup() -> tuple[Path, dict[str, str]]:
     py312 = find_python312()
     if py312 is None:
@@ -386,7 +442,8 @@ def setup() -> tuple[Path, dict[str, str]]:
     ensure_backend_deps(vpy)
     ensure_frontend_deps()
     bangla_env = ensure_bangla_ocr()
-    return vpy, bangla_env
+    llm_env = ensure_local_llm()
+    return vpy, {**bangla_env, **llm_env}
 
 
 def main(argv: list[str] | None = None) -> int:

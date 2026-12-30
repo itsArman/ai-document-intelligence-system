@@ -7,9 +7,12 @@ honest uncertainty handling: **missing fields are `null`, never invented;
 uncertain records are flagged `MANUAL_REVIEW_REQUIRED`.**
 
 ## Measured results (synthetic data, real measurements — see `evaluation/`)
-- **Tests:** 55 pytest tests passing (processing, OCR incl. degraded scans,
-  spreadsheet, extraction, validation, API, security, failure scenarios,
-  Articul8 advisory layer + local-LLM guardrails, all mocked).
+- **Tests:** full pytest suite passing — run
+  `cd backend && ../.venv/bin/python -m pytest tests/ -q` for the current
+  count (processing, OCR incl. degraded scans, spreadsheet registers,
+  multi-invoice splitting, extraction, validation, API, security,
+  persistent queue, embeddings, failure scenarios, Articul8 advisory
+  layer + local-LLM guardrails).
 - **Extraction evaluation:** 20 labelled synthetic invoices, 20/20 success,
   **99.37% field accuracy**, ~0.03 s/document average
   (`evaluation/evaluation_report.json`).
@@ -19,7 +22,17 @@ uncertain records are flagged `MANUAL_REVIEW_REQUIRED`.**
   (`evaluation/ocr_robustness_report.json`, per-variant detail included).
 - **Large PDF:** 1000-page digital PDF processed page-by-page in **0.11 s**
   (~8,800 pages/s, peak RSS ~58 MB) (`evaluation/large_pdf_report.json`).
-- **Free local LLM fallback (live, synthetic free-form set):** rules-only
+- **Expanded category evaluation (synthetic):** varied layouts, scanned
+  images, line items, register rows and multi-invoice files each
+  **100% field accuracy** on their labelled cases; label-less rules-only
+  37.5% (the LLM stage exists for those — next bullet)
+  (`evaluation/expanded_report.json`).
+- **Scanned PDF:** 20-page image-only PDF (one invoice/page) → 20 records,
+  no failed pages; page-wise parallel OCR (balanced, 2 at a time)
+  **37.2 s vs 46.9 s serial (1.26×)** on this host; 1000-page figure
+  (~31 min) is a labelled linear extrapolation, not a measured run
+  (`evaluation/scanned_pdf_report.json`).
+- **Free local LLM extraction (live, synthetic free-form set):** rules-only
   field accuracy **35.42%** → rules + Ollama `qwen2.5:1.5b` **95.83%**
   (6 paragraph/email-style invoices, 8 fields each); ~7.6–9.3 s/document
   on this loaded 4-CPU/no-GPU host after a 38 s first-call model load
@@ -38,8 +51,17 @@ claimed — see Known limitations.
 ## Stack & design decisions
 Alternatives to the suggested technologies are explicitly allowed by the
 brief; full rationale table in `docs_architecture.md`.
-- **Backend:** Python FastAPI + SQLite (PostgreSQL-ready schema, indexed).
+- **Backend:** Python FastAPI + SQLite by default (zero hassle);
+  PostgreSQL via `DATABASE_URL` + optional `psycopg` (same schema/queries).
   FastAPI chosen for the Python OCR/spreadsheet ecosystem in one process.
+- **Multi-invoice files:** a PDF/image containing several invoices splits
+  into one record per invoice (`part_index/part_total`, shared source
+  file); register spreadsheets (header + one invoice per row) split per
+  row — the header is never data. A multi-page single invoice does not
+  split (same/repeated or absent invoice number on continuation pages).
+- **Multi-page TIFF:** every frame is OCR'd with `[Page n]` markers;
+  frames beyond `MAX_TIFF_FRAMES` (default 50) flag manual review
+  instead of being silently dropped.
 - **Frontend:** React + Vite dashboard (stats, filters, status badges,
   confidence/source per field, correction, history, export, responsive,
   keyboard/ARIA basics).
@@ -51,30 +73,49 @@ brief; full rationale table in `docs_architecture.md`.
   still weak) deskew, adaptive threshold, denoise, 90/180/270 rotations,
   inversion. Each pass is scored; the best wins and the chosen pass is stored
   in metadata. `GET /health` reports the engine that will actually run.
-- **Spreadsheets:** pandas/openpyxl (+xlrd for .xls), all sheets,
-  label:value rows normalised so the same extraction rules apply to PDF,
-  Excel and CSV (enables PDF↔Excel cross-verification).
+- **Spreadsheets:** pandas/openpyxl (+xlrd for .xls), all sheets.
+  Register-style sheets (Invoice Number/Date/Supplier/…/Total header,
+  English or Bangla) become one record per row with columns mapped;
+  single-invoice sheets keep label:value normalisation so the same
+  extraction rules apply to PDF, Excel and CSV (PDF↔Excel cross-check
+  then works per invoice/row).
 - **Extraction:** rule/regex-first with label synonyms (Bill No, Amount
   Payable, VAT, Vendor, Billed To…), date formats normalised to ISO
   (`15/12/2026`, `20 Dec 2026`, …), currency symbols (৳/Tk→BDT, $→USD, €, £),
   thousand separators, OCR digit-confusion tolerance, per-field
-  `confidence` + `source`. Optional LLM fallback (local Ollama) exists but is
-  **disabled by default; no API key was used** (mocked unit test covers it).
+  `confidence` + `source`. **Structured LLM extraction is a first-class
+  pipeline stage:** a local Ollama model is auto-detected at startup/health
+  (`LLM_MODE=auto`, default) and asked only for missing/low-confidence
+  fields (label-less invoices), with source-text grounding verification —
+  ungrounded values are rejected, rule values are never overwritten.
+  No Ollama/model → rules-only, stated honestly in `/health` and the
+  dashboard; never faked. No paid API, no key.
 - **Validation:** missing fields, invalid numerics, duplicate invoice
   numbers, subtotal+tax vs total, line-item sums and per-item math, plus
   PDF-PDF / PDF-Excel cross-verification by invoice number.
-- **Background jobs:** FastAPI BackgroundTasks + DB job status + UI polling.
-  Scale-up: Redis/BullMQ or Celery (documented).
-- **Search:** keyword + semantic via TF-IDF cosine similarity.
-  Scale-up: vector DB (pgvector/Qdrant).
-- **Security guard (no access key, by design):** reviewers run this with
-  zero credentials — there is no auth/key machinery to configure. Always-on
+- **Background jobs:** persistent DB job queue — jobs are claimed from a
+  `jobs` table, so queued/processing work **survives a restart**
+  (recovered on startup). Redis/RQ is an optional scale-out profile
+  (`QUEUE_BACKEND=rq`, `docker compose --profile scale`).
+- **Search:** keyword + semantic. With the optional `fastembed` package
+  installed, documents get real local embeddings
+  (`BAAI/bge-small-en-v1.5`, 384-dim, lazy download) and semantic search
+  ranks by embedding cosine; without it, TF-IDF lexical fallback is used
+  and labelled `semantic_tfidf` in API/UI — never presented as embeddings.
+- **Large scanned PDFs:** page-wise parallel OCR bounded by performance
+  mode, persisted progress (`pages_done/pages_total/failed_pages` in
+  status + dashboard), per-page text cache so reprocess **resumes**
+  finished pages and retries only failed/missing ones.
+- **Security guard (no access key by default):** reviewers run this with
+  zero credentials. Optional `AUTH_ENABLED=1` + `AUTH_API_KEY` adds an
+  API-key check for real deployments; it is off unless the operator
+  turns it on. Always-on
   guards: upload quarantine (zip-bomb/macro/active-PDF/image-bomb),
   extension + magic-byte checks, host validation, strict CSP/security
   headers, CORS allow-list, per-IP rate limit, request size/timeout caps,
   CSV formula-injection escaping, audit log, secret scan + dependency
   audit in CI. Full threat model + deployment checklist: `SECURITY.md`.
-  Add auth/TLS before any real deployment.
+  Enable the optional auth + TLS before any real deployment.
 
 ## Setup (fresh clone → running)
 
@@ -141,20 +182,23 @@ Sample files: binary samples (PNG/XLSX) are regenerated after cloning with
 `python samples/generate_samples.py`.
 
 Optional configuration: copy `.env.example` values into your shell
-(`CORS_ORIGINS`, `ALLOWED_HOSTS`, `MAX_UPLOAD_MB`, `LLM_FALLBACK`,
-`ARTICUL8_API_KEY`, …). None of it is required to run or review the
-project — there is no access key to set. (`ARTICUL8_API_KEY` only
-enables the optional external Articul8 advisory service; it does not
-gate this project.)
+(`CORS_ORIGINS`, `ALLOWED_HOSTS`, `MAX_UPLOAD_MB`, `LLM_MODE`,
+`DATABASE_URL`, `AUTH_ENABLED`, `ARTICUL8_API_KEY`, …). None of it is
+required to run or review the project — auth is off by default and
+there is no access key to set. (`ARTICUL8_API_KEY` only enables the
+optional external Articul8 advisory service; it does not gate this
+project.) Optional scale/AI extras live in
+`backend/requirements-optional.txt` (fastembed, psycopg, redis, rq).
 
-Optional free local LLM (Ollama — no paid API, no key):
+Free local LLM extraction (Ollama — no paid API, no key): the launcher
+checks for Ollama and offers the one-time model pull; the backend
+auto-detects a reachable Ollama + pulled model (`LLM_MODE=auto` default,
+`off` disables, `ollama` forces). Manual equivalent:
 ```bash
-# Install Ollama from https://ollama.com/download (user-space tarball works:
-# extract ollama-linux-amd64.tar.zst and put bin/ollama on PATH), then:
+# Install Ollama from https://ollama.com/download, then:
 ollama pull qwen2.5:1.5b     # ~1 GB, CPU-friendly small model
 ollama serve                  # http://127.0.0.1:11434
-LLM_FALLBACK=ollama OLLAMA_MODEL=qwen2.5:1.5b \
-  ../.venv/bin/uvicorn app.main:app --port 8000
+# just start the backend — /health reports llm: {active, reason, model}
 ```
 Guardrails: temperature 0, strict JSON prompt (copy exactly, null if
 absent), a value is accepted only if it literally appears in the source
@@ -165,18 +209,21 @@ degrades gracefully. See `evaluation/llm_fallback_report.json`.
 
 Docker (provided, **untested on the development host** — no Docker there):
 `docker compose up --build` → frontend http://localhost:5173, API :8000.
+Scale-out profile (PostgreSQL + Redis + RQ worker):
+`docker compose --profile scale up --build` with `DATABASE_URL` and
+`QUEUE_BACKEND=rq` set on the backend (see `docker-compose.yml`).
 
 ## API
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/documents/upload` | Multi-file upload, 202 + background jobs |
 | GET | `/documents?limit&offset&status&manual_review` | Paginated, filterable list |
-| GET | `/documents/{id}/status` | Polling status |
+| GET | `/documents/{id}/status` | Polling status + page progress/failed pages + part info |
 | GET | `/documents/{id}` | Full result, errors, text, metadata |
 | GET | `/documents/{id}/history` | Processing + correction audit trail |
 | PATCH | `/documents/{id}/correct` | Manual correction (re-validates, audit-logged) |
 | POST | `/documents/{id}/reprocess` | Reprocess from stored original |
-| GET | `/search?q=&mode=keyword\|semantic` | Keyword / TF-IDF semantic search |
+| GET | `/search?q=&mode=keyword\|semantic` | Keyword / semantic (embeddings, else TF-IDF labelled) |
 | GET | `/documents/{id}/original` | Original file (inline preview) |
 | GET | `/export?format=json\|csv` | Export ALL documents (every status), streamed |
 | GET | `/stats` | Aggregate counts |
@@ -189,6 +236,8 @@ Errors are structured: `{"detail": {"code": "UNSUPPORTED_TYPE", "message": …}}
 .venv/bin/pip install -r backend/requirements-dev.txt
 cd backend && ../.venv/bin/python -m pytest tests/ -q
 cd .. && .venv/bin/python evaluation/run_evaluation.py          # labelled set
+.venv/bin/python evaluation/expanded_evaluation.py              # per-category set
+.venv/bin/python evaluation/scanned_pdf_benchmark.py            # 20-page scanned PDF
 .venv/bin/python evaluation/ocr_robustness.py                   # degraded scans
 .venv/bin/python evaluation/large_pdf_benchmark.py              # 1000-page PDF
 ARTICUL8_API_KEY=... .venv/bin/python evaluation/articul8_live_check.py  # optional live Bivia check
@@ -198,12 +247,18 @@ cd frontend && npm run build
 Sample files for manual testing: `samples/` (see `samples/README.md`),
 including degraded scans in `samples/degraded/`.
 CI workflow (`.github/workflows/ci.yml`) runs lint + tests + evaluation +
-frontend build; it was YAML-validated locally but not executed on GitHub.
+frontend build + dependency/secret audits on GitHub.
 
 ## Database
 SQLite file at `backend/data.db` by default (`DATABASE_PATH` to override);
-uploads in `backend/uploads/` (`UPLOAD_DIR`). Schema, ERD and indexes:
-`docs_architecture.md`. `init_db()` creates/migrates idempotently on startup.
+uploads in `backend/uploads/` (`UPLOAD_DIR`). PostgreSQL: install
+`backend/requirements-optional.txt`, set
+`DATABASE_URL=postgresql://user:pass@host/db` — same schema/queries,
+placeholder translation in `backend/app/db.py`. Tables include
+`documents` (with `parent_id/part_index/part_total` for multi-invoice
+parts and `embedding_json`), `jobs` (persistent queue), `page_cache`
+(large-PDF resume), history and audit log. Schema/ERD:
+`docs_architecture.md`. `init_db()` creates/migrates idempotently.
 
 ## Bangla OCR, fields, limits, export
 - **Bangla (বাংলা) invoices:** extraction understands Bangla labels
@@ -248,16 +303,18 @@ uploads in `backend/uploads/` (`UPLOAD_DIR`). Schema, ERD and indexes:
   Missing structured values = null, never invented.
   Validation math: total = subtotal + tax - discount + shipping.
 - **Limits (env-configurable):** `MAX_FILES_PER_UPLOAD=2000`,
-  `MAX_UPLOAD_MB=25` per file, `WORKER_CONCURRENCY` parallel workers;
+  `MAX_UPLOAD_MB=200` per file (streamed to disk; oversize fails that
+  file only in a batch, clear 413 for single upload),
+  `WORKER_CONCURRENCY` parallel workers;
   uploads stream to disk, PDFs/spreadsheets are
   processed before slow OCR images. Ambiguous slash dates are read
   day-first (BD convention) unless a part cannot be a month/day.
 - **Lightweight performance modes:** `PERFORMANCE_MODE=light|balanced|max`
   (default **balanced**, sized for an office PC). OCR — the heavy part —
-  runs **1 image at a time** in light/balanced (the ONNX engine is
-  already multithreaded; 4 parallel OCR jobs peaked over 1.4 GB RSS in
-  profiling, serial OCR peaks around 0.78 GB and is faster overall),
-  while PDFs/spreadsheets still process in parallel. The OCR engine
+  runs **1 image at a time in light, 2 in balanced** (page-wise parallel
+  for large scanned PDFs; each ONNX session is thread-capped to avoid
+  contention — measured 1.26× on a 20-page scanned PDF), 4 in max.
+  PDFs/spreadsheets process in parallel on the worker pool. The OCR engine
   loads lazily on the first image (idle backend ~52 MB, health does not
   load it), Bangla merge uses 2 Tesseract passes instead of 4, OCR
   input is capped at 2000px (1600 light / 2400 max), and dashboard
@@ -299,15 +356,18 @@ uploads in `backend/uploads/` (`UPLOAD_DIR`). Schema, ERD and indexes:
   degradations of a clean invoice; real-world scan accuracy (handwriting,
   torn/folded paper, stamps over text, severe shadows) is **not measured**
   and not claimed. Handwriting is not supported.
-- Regex extraction targets labelled invoice layouts; free-form layouts yield
-  nulls + manual-review flags rather than guesses. Multi-frame TIFF: first
-  frame only. Encrypted PDFs are rejected with a clear error.
-- SQLite (WAL) + bounded in-process worker pool handle 2000-file batches
-  on one host (measured below), but multi-host scale still needs the
-  documented queue/PostgreSQL path; a 1000-page **scanned** PDF OCRs every page and needs the
-  documented worker-queue scale-up (not benchmarked).
-- Docker/compose and the GitHub CI workflow are provided but **untested**
-  (no Docker/GitHub run on the development host; YAML syntax validated).
+- Regex extraction targets labelled invoice layouts; label-less layouts
+  rely on the local LLM stage when Ollama is present, otherwise nulls +
+  manual-review flags rather than guesses. Encrypted PDFs are rejected
+  with a clear error. Multi-invoice splitting needs invoice-number
+  evidence; two totals with no numbers flag `POSSIBLE_MULTI_INVOICE`.
+- Default SQLite + DB job queue handle 2000-file batches on one host;
+  multi-host scale uses the optional PostgreSQL + Redis/RQ profile
+  (implemented, Docker-untested here). A 1000-page **scanned** PDF is
+  extrapolated (~31 min at balanced on this host), not measured.
+- Docker/compose is provided but **untested** (no Docker on the
+  development host). PostgreSQL/RQ code paths are unit-tested with
+  fakes, not against live servers here.
 - Frontend build passes and the API was smoke-tested live, but the UI was
   **not screenshot-checked** (no browser on the development host).
 - Auth is a single optional API key, not user accounts/roles; put the API
@@ -320,7 +380,8 @@ uploads in `backend/uploads/` (`UPLOAD_DIR`). Schema, ERD and indexes:
   weaker than large hosted models. Grounding guardrails reject invented
   values, but a grounded-yet-wrong pick (e.g. the wrong amount that does
   appear in the text) is possible — hence 0.60 confidence, validation
-  math, and manual review on conflict. Optional and off by default.
+  math, and manual review on conflict. Auto-detected when present;
+  rules-only (and labelled as such) when absent.
 
 See `docs_architecture.md` (diagrams, schema, scale-up), `AI_DISCLOSURE.md`
-(AI-assisted development + prompts), `PROGRESS.md`, `CHANGELOG.md`.
+(AI-assisted development + prompts), `SECURITY.md`, `CHANGELOG.md`.

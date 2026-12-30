@@ -4,7 +4,7 @@
 ```mermaid
 flowchart LR
   UI[React/Vite dashboard] -->|upload / poll / search / correct / export| API[FastAPI REST API]
-  API -->|validate type+size, store file, queue job| JOBS[BackgroundTasks job runner]
+  API -->|validate type+size, store file, enqueue| JOBS[Persistent DB job queue; optional Redis/RQ]
   JOBS --> PROC[Processing layer]
   PROC --> PDF[PyMuPDF page-by-page]
   PROC --> OCR[Multi-pass OCR: RapidOCR + OpenCV preprocessing, Tesseract fallback]
@@ -13,13 +13,13 @@ flowchart LR
   OCR --> EXT
   SHEET --> EXT
   EXT --> VAL[Validation: missing, math, duplicates, PDF-PDF / PDF-Excel cross-verify]
-  EXT -.->|missing/low-confidence fields only, grounded values only| LLM[Free local LLM: Ollama qwen2.5:1.5b, optional]
+  EXT -.->|missing/low-confidence fields only, grounded values only| LLM[Local LLM stage: Ollama qwen2.5:1.5b, auto-detected]
   LLM -.-> VAL
   VAL --> AI[Advisory AI: Articul8 Bivia choice API, optional]
   AI -.->|feature summary only, never raw text| BIVIA[api.articul8.ai/bivia/choice]
-  VAL --> DB[(SQLite, PostgreSQL-ready schema, indexed)]
+  VAL --> DB[(SQLite default / PostgreSQL via DATABASE_URL)]
   AI --> DB
-  API --> SEARCH[Keyword + TF-IDF semantic search]
+  API --> SEARCH[Keyword + semantic: embeddings if installed, else TF-IDF labelled]
   SEARCH --> DB
   API --> EXPORT[JSON / CSV export]
 ```
@@ -29,20 +29,21 @@ flowchart LR
 sequenceDiagram
   participant U as User (React UI)
   participant A as FastAPI API
-  participant J as Background job
+  participant J as Job queue worker
   participant P as Processing + OCR
-  participant D as SQLite
+  participant D as DB (SQLite/PostgreSQL)
   U->>A: POST /documents/upload (multi-file)
   A->>A: extension allow-list, size limit, filename sanitisation
   A->>D: create document (status=queued) + history event
   A-->>U: 202 {documents:[{id,status:queued}]}
-  A->>J: run_job(doc_id)
+  A->>D: enqueue job (persistent)
+  J->>D: claim oldest queued job
   J->>D: status=processing
-  J->>P: process_document (magic-byte sniff, then PDF/OCR/spreadsheet)
-  P-->>J: text + metadata (pages / OCR pass chosen / sheets)
-  J->>J: extract fields (rules; optional local-LLM grounded fill), validate, cross-verify
+  J->>P: process_document_parts (split multi-invoice/register/TIFF frames)
+  P-->>J: one part per invoice + metadata (progress, failed pages, OCR pass)
+  J->>J: extract per part (rules + auto-detected local-LLM grounded fill), validate, cross-verify
   J->>J: rules decide manual_review; optional Bivia second opinion (can only raise review)
-  J->>D: status=completed, result, errors, manual_review, ai_decision, history
+  J->>D: part records completed, result, errors, manual_review, ai_decision, history; job done
   U->>A: GET /documents/{id}/status (poll)
   U->>A: PATCH /documents/{id}/correct (optional, audit-logged)
 ```
@@ -72,7 +73,11 @@ erDiagram
     TEXT filename
     TEXT file_type
     INTEGER size_bytes
-    TEXT status "queued|processing|completed|failed"
+    TEXT status "queued|processing|completed|failed|quarantined"
+    TEXT parent_id "multi-invoice source record"
+    INTEGER part_index
+    INTEGER part_total
+    TEXT embedding_json "optional semantic vector"
     TEXT invoice_number "indexed, synced from result"
     TEXT extracted_text
     TEXT result_json "structured fields + line_items + _field_meta"
@@ -91,7 +96,28 @@ erDiagram
     TEXT detail
     TEXT created_at
   }
+  jobs {
+    TEXT id PK
+    TEXT document_id FK
+    TEXT status "queued|processing|done|failed"
+    INTEGER attempts
+    TEXT worker
+  }
+  page_cache {
+    TEXT document_id PK
+    INTEGER page PK
+    TEXT text "per-page OCR text for resume/retry"
+  }
+  audit_log {
+    INTEGER id PK
+    TEXT event
+    TEXT ip
+    TEXT detail
+  }
 ```
+Multi-invoice parts are sibling `documents` rows sharing one stored
+original (`parent_id` = first part). Register rows and TIFF frames use
+the same part mechanism.
 Indexes: `status`, `created_at`, `invoice_number`, `manual_review`,
 `processing_history(document_id)`. `init_db()` creates everything idempotently
 and migrates older databases in place (adds `invoice_number` + backfills).
@@ -107,10 +133,10 @@ allows alternatives with explanation:
 | Node/NestJS | Python FastAPI | OCR + spreadsheet ecosystem in one process/language |
 | Python OCR tools | RapidOCR (ONNX, pip-only) + OpenCV preprocessing, Tesseract fallback | No system binary needed; models bundled in the pip package |
 | pandas/openpyxl | pandas/openpyxl/xlrd | As suggested, all sheets |
-| LLM API | Rule/regex-first + optional free local Ollama `qwen2.5:1.5b` (disabled by default, no paid API/key) + Articul8 Bivia choice API as advisory second opinion | Deterministic rules authoritative and auditable; LLM fills only missing/low-confidence fields with grounded values; Bivia (choice-only, not an LLM) can only raise manual review |
-| PostgreSQL/MongoDB | SQLite, PostgreSQL-ready schema | Zero-setup demo; plain types + JSON-as-TEXT make migration a connection change |
-| Redis/BullMQ | FastAPI BackgroundTasks + DB job status + polling | No extra service for MVP scale; queue is the documented scale-up |
-| Vector DB | TF-IDF cosine semantic search | Local, verified, no embedding service; pgvector/Qdrant is the scale-up |
+| LLM API | Rule/regex-first + free local Ollama `qwen2.5:1.5b` structured extraction auto-detected when present (no paid API/key) + Articul8 Bivia choice API as advisory second opinion | Deterministic rules authoritative and auditable; LLM fills only missing/low-confidence fields with grounded values; Bivia (choice-only, not an LLM) can only raise manual review |
+| PostgreSQL/MongoDB | SQLite default, PostgreSQL via `DATABASE_URL` | Zero-setup default; same schema/queries, placeholder translation layer |
+| Redis/BullMQ | Persistent DB job queue default; Redis/RQ optional profile | Jobs survive restart with no extra service; RQ for multi-host scale |
+| Vector DB | Local embeddings (fastembed bge-small, optional) stored per document; TF-IDF labelled fallback | Real semantic ranking without a service; pgvector/Qdrant if corpus outgrows in-DB vectors |
 
 ## Advisory AI + local LLM design
 - **Articul8 Bivia** (`backend/app/articul8_client.py` + `ai_decision.py`):
@@ -126,16 +152,22 @@ allows alternatives with explanation:
   missing/low-confidence fields. Values accepted only if grounded in the
   source text; never overwrites rule values (conflict → manual review);
   `source="llm_local"`, 0.60 confidence, validation math still applies.
-  Optional, off by default, graceful when unavailable. Measured on a
+  Auto-detected when Ollama + model are present, graceful rules-only
+  when unavailable (labelled in /health). Measured on a
   synthetic free-form set: `evaluation/llm_fallback_report.json`.
 
-## Scale-up path (documented, not in this MVP)
-- Workers: Celery/RQ + Redis (or BullMQ) instead of in-process BackgroundTasks;
-  OCR is CPU-bound, so scale worker replicas horizontally.
-- Database: PostgreSQL (schema already compatible), pgvector for embeddings.
+## Scale-up path
+- Workers: Redis/RQ profile (`QUEUE_BACKEND=rq`, compose `--profile
+  scale`); OCR is CPU-bound, scale worker replicas horizontally.
+  Default DB queue already survives restarts on one host.
+- Database: PostgreSQL via `DATABASE_URL`; pgvector if embedding corpus
+  outgrows in-DB JSON vectors.
 - Storage: object storage (S3/MinIO) for originals instead of local disk.
-- API: run behind a reverse proxy with TLS; add real auth (none is built in, by design for assessment review),
-  keep rate limiting, add per-tenant isolation if multi-company.
-- A 1000-page **digital** PDF processes page-by-page in well under a second
-  (measured, `evaluation/large_pdf_report.json`). A 1000-page **scanned** PDF
-  OCRs every page and belongs on the worker queue — not benchmarked here.
+- API: reverse proxy with TLS; optional built-in API key
+  (`AUTH_ENABLED=1`, off by default for assessment review), rate
+  limiting, per-tenant isolation if multi-company.
+- A 1000-page **digital** PDF processes page-by-page in well under a
+  second (measured, `evaluation/large_pdf_report.json`). Scanned PDFs
+  OCR page-wise in parallel with persisted progress + resume; 20-page
+  benchmark and labelled 1000-page extrapolation:
+  `evaluation/scanned_pdf_report.json`.

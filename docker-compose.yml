@@ -1,7 +1,10 @@
 # NOTE: Docker was not available on the development host, so this compose
 # stack is provided but UNTESTED here. Verified path: README local run.
-# Usage (on a machine with Docker):  docker compose up --build
-# Frontend: http://localhost:5173   Backend API: http://localhost:8000/docs
+# Default (zero-hassle):  docker compose up --build
+#   Frontend http://localhost:5173   Backend http://localhost:8000/docs
+# Scale-out profile (PostgreSQL + Redis/RQ worker):
+#   docker compose --profile scale up --build
+#   (set DATABASE_URL / QUEUE_BACKEND=rq on backend; see README)
 services:
   backend:
     build:
@@ -10,15 +13,20 @@ services:
     ports:
       - "8000:8000"
     environment:
-      # No access key/auth by design (see SECURITY.md); do not expose publicly.
+      # No access key/auth by default (see SECURITY.md); AUTH_ENABLED=1 +
+      # AUTH_API_KEY turns on the optional API key for real deployments.
+      AUTH_ENABLED: "${AUTH_ENABLED:-0}"
+      AUTH_API_KEY: "${AUTH_API_KEY:-}"
       ALLOWED_HOSTS: "localhost,127.0.0.1,backend"
       CORS_ORIGINS: "http://localhost:5173"
+      DATABASE_URL: "${DATABASE_URL:-}"
+      QUEUE_BACKEND: "${QUEUE_BACKEND:-db}"
+      REDIS_URL: "${REDIS_URL:-redis://redis:6379/0}"
       # Optional advisory AI (Articul8 Bivia choice API). Pass your own key
-      # via shell env; never commit it:  ARTICUL8_API_KEY=... docker compose up
+      # via shell env; never commit it.
       ARTICUL8_API_KEY: "${ARTICUL8_API_KEY:-}"
-      # Optional free local LLM: point at an Ollama server reachable from
-      # the container (e.g. host.docker.internal) and set LLM_FALLBACK=ollama.
-      LLM_FALLBACK: "${LLM_FALLBACK:-disabled}"
+      # Optional free local LLM: auto-detected when Ollama is reachable.
+      LLM_MODE: "${LLM_MODE:-auto}"
       OLLAMA_HOST: "${OLLAMA_HOST:-http://host.docker.internal:11434}"
       OLLAMA_MODEL: "${OLLAMA_MODEL:-qwen2.5:1.5b}"
     volumes:
@@ -31,5 +39,36 @@ services:
       - "5173:80"
     depends_on:
       - backend
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["scale"]
+    environment:
+      POSTGRES_DB: docintel
+      POSTGRES_USER: docintel
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-docintel-local-only}"
+    ports:
+      - "5432:5432"
+    volumes:
+      - docintel-pg:/var/lib/postgresql/data
+  redis:
+    image: redis:7-alpine
+    profiles: ["scale"]
+    ports:
+      - "6379:6379"
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    profiles: ["scale"]
+    command: ["python", "-m", "app.rq_worker"]
+    environment:
+      DATABASE_URL: "${DATABASE_URL:-postgresql://docintel:docintel-local-only@postgres:5432/docintel}"
+      REDIS_URL: "redis://redis:6379/0"
+      LLM_MODE: "${LLM_MODE:-auto}"
+      OLLAMA_HOST: "${OLLAMA_HOST:-http://host.docker.internal:11434}"
+    depends_on:
+      - postgres
+      - redis
 volumes:
   docintel-data:
+  docintel-pg:

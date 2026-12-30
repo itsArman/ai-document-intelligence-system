@@ -1,17 +1,20 @@
 # Security
 
-## Design stance: no access key, on purpose
+## Design stance: no access key by default, optional auth for deployment
 
-This is an assessment project. **There is intentionally no authentication
-or access key anywhere in the project** — a reviewer clones the repo,
-runs `START.bat` / `./start.sh`, and the dashboard works with zero
-credentials and zero setup hassle. Do not expose this stack to the
-internet as-is.
+This is an assessment project. **Authentication is off by default** — a
+reviewer clones the repo, runs `START.bat` / `./start.sh`, and the
+dashboard works with zero credentials and zero setup hassle. For a real
+deployment the operator can turn on the built-in API-key check
+(`AUTH_ENABLED=1` + `AUTH_API_KEY`, sent as `X-API-Key` or Bearer;
+`/health` and `/ready` stay open; failures are audit-logged). That is a
+single shared key, not user accounts/RBAC. Do not expose this stack to
+the internet as-is.
 
 Before any real deployment the operator **must** add, at minimum:
 
-- Authentication + authorisation (user accounts / SSO / reverse-proxy
-  auth) — there is no user model, RBAC, or session handling here.
+- Authentication + authorisation (the optional API key above, or
+  user accounts / SSO / reverse-proxy auth for anything multi-user).
 - TLS (HTTPS) via a reverse proxy; HSTS is emitted when the app sees an
   HTTPS request/`X-Forwarded-Proto: https` with `TRUST_PROXY=1`.
 - Network restriction (bind localhost / private network, firewall),
@@ -27,7 +30,7 @@ service. It does not gate viewing or running this project.
 
 ## Threat model (assessment scope)
 
-Assets: uploaded documents, extracted text/fields, the SQLite database.
+Assets: uploaded documents, extracted text/fields, the database (SQLite/PostgreSQL).
 Adversaries considered: malicious/corrupt uploads (zip bombs, macros,
 active PDFs, image bombs), spreadsheet formula injection via exported
 CSV, XSS through extracted text/filenames, path traversal, DNS
@@ -73,12 +76,12 @@ being "unhackable" — no such claim is made.
   holds placeholders only; `scripts/security_scan.py` runs in CI.
 - **Dependency guard**: CI runs `pip-audit` (backend), `npm audit`
   (frontend) and the secret scan. Local results are reported honestly
-  in PROGRESS.md; an audit tool finding nothing today is not a
-  guarantee about tomorrow.
+  An audit tool finding nothing today is not a guarantee about tomorrow.
 
 ## Deployment checklist
 
-1. Reverse proxy with TLS + authentication in front; app bound to
+1. Reverse proxy with TLS in front, `AUTH_ENABLED=1` + a strong
+   `AUTH_API_KEY` (or stronger auth); app bound to
    localhost/private interface only.
 2. `ALLOWED_HOSTS=<your-host>`, `CORS_ORIGINS=<your-frontend-origin>`,
    `TRUST_PROXY=1` only if the proxy strips/sets `X-Forwarded-For`.

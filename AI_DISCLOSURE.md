@@ -33,11 +33,13 @@ decision in the walkthrough.
   "Bugless" is not claimed; see README limitations.
 
 ## LLM / AI use inside the product
-Extraction is rule/regex-first. Two optional AI components, both **off by
-default**, neither uses a paid API in the repo:
+Extraction is rule/regex-first. Two AI components, neither uses a paid
+API in the repo:
 
-1. **Free local LLM fallback** (`backend/app/llm_local.py`): Ollama
-   `qwen2.5:1.5b` on CPU, enabled with `LLM_FALLBACK=ollama`. Asked only
+1. **Free local LLM structured extraction** (`backend/app/llm_local.py`):
+   Ollama `qwen2.5:1.5b` on CPU, **auto-detected** when a local Ollama
+   server + pulled model are present (`LLM_MODE=auto` default; `off`
+   disables). Asked only
    for missing/low-confidence fields. Exact prompt template:
    "You extract invoice fields from a document. Reply with ONLY a JSON
    object, no explanation, with exactly these keys and types: {schema}.
@@ -46,6 +48,11 @@ default**, neither uses a paid API in the repo:
    never invent a value that is not written in the text. Document text:
    --- {text} ---" (temperature 0). Returned values are accepted only if
    grounded in the source text; the LLM never overwrites rule values.
+   When Ollama/model is absent the pipeline runs rules-only and
+   `/health`/dashboard say so (`llm.reason`); output is never faked.
+   Semantic-search embeddings (optional `fastembed`,
+   `BAAI/bge-small-en-v1.5`) are a local model too; without it search
+   falls back to TF-IDF and is labelled as such.
 2. **Articul8 Bivia advisory decisions** (`backend/app/articul8_client.py`,
    `ai_decision.py`): Bivia is a choice decision API, not a general LLM.
    Questions sent (with a compact feature summary appended — field
@@ -62,3 +69,11 @@ default**, neither uses a paid API in the repo:
    only raises manual review. Live verification used synthetic summaries
    only (`evaluation/articul8_decision_report.json`); the candidate's own
    `ARTICUL8_API_KEY` env enables it in the project — no key is in the repo.
+
+- External-review pass (another AI reviewer tested the repo and reported
+  gaps: multi-invoice files losing records, register CSV header-as-data,
+  multi-page TIFF first-frame-only, LLM not in the main pipeline,
+  large scanned-PDF speed/progress, queue/search/database/auth/evaluation
+  upgrades, personal notes in the repo, README contradictions). Each
+  claim was reproduced first, then fixed with tests; measured results
+  are in `evaluation/` (expanded category report, scanned-PDF benchmark).

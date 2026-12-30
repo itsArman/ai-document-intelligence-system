@@ -1,5 +1,38 @@
 # Changelog
 
+## 2.0.0 — External-review fixes + upgrades (2026-12-30)
+Reproduced first, then fixed (each with tests):
+- Multi-invoice files: 3-invoice PDF previously yielded 1 record, rest
+  silently lost. Now split per invoice (page/section boundaries,
+  part_index/part_total, shared source); multi-page single invoice
+  does not split; possible-multi flag when evidence is weak.
+- Register CSV/XLSX: header row was extracted as data
+  (invoice_number="Date"). Register sheets now yield one record per
+  row (EN+BN column mapping, header never data, empty cells null);
+  PDF-Excel cross-check works per row.
+- Multi-page TIFF: all frames OCR'd with page markers (was first
+  frame only); frame cap flags manual review instead of dropping.
+- LLM main pipeline: local Ollama structured extraction auto-detected
+  (LLM_MODE=auto), launcher offers model pull, grounding verification
+  unchanged, honest rules-only status in /health + dashboard.
+  Live re-run: rules 35.42% -> rules+LLM 95.83% (synthetic free-form).
+- Large scanned PDF: page-wise parallel OCR (balanced 2, ONNX threads
+  capped), persisted progress + failed-page list, per-page cache
+  resume/retry, upload limit 25MB -> 200MB. 20-page scanned benchmark:
+  46.9s serial -> 37.2s parallel (1.26x); 1000-page ~31min labelled
+  extrapolation.
+Upgrades (optional profiles; default stays zero-hassle, no key):
+- Persistent DB job queue (survives restart, recovery on startup);
+  Redis/RQ optional profile. PostgreSQL via DATABASE_URL; optional
+  AUTH_ENABLED API key (default OFF). Real embeddings via optional
+  fastembed (verified 384-dim) with TF-IDF fallback labelled honestly.
+- Expanded per-category evaluation (layouts/scanned/line-items/
+  register/multi-invoice 100% on synthetic labelled cases; label-less
+  rules-only 37.5%). Seller/Buyer label-vs-name extraction bug fixed.
+- PROGRESS.md removed from repo (personal notes); README/SECURITY/
+  architecture/AI-disclosure contradictions fixed (test count, auth,
+  LLM, limits, search, TIFF).
+
 ## 1.9.1 — CI audit fix: vite 7 (2026-12-30)
 - GitHub CI frontend job failed `npm audit --audit-level=high`:
   esbuild <=0.24.2 / vite <=6.4.5 (GHSA-67mh-4wv8-2f99). Upgraded
