@@ -1,0 +1,345 @@
+"""Rule/regex-first invoice extraction with label synonyms, multiple date
+formats, currency symbols and OCR-tolerant money parsing.
+
+Missing values stay None — never invented. Optional free local LLM
+fallback (Ollama, guarded/grounded, disabled by default, no paid API or
+key — see llm_local.py).
+"""
+
+import logging
+import re
+from datetime import datetime
+
+log = logging.getLogger("docintel.extraction")
+
+# Money token: thousand separators (comma or space), optional decimals, and
+# safe OCR digit confusions inside the token (O->0, l/I/|->1). The token must
+# start and end with a digit-like character so labels are never swallowed.
+_DIGIT = r"[0-9OIl]"
+MONEY = (
+    rf"[-+]?\d{{1,3}}(?:,\d{{3}})+(?:\.\d{{2}})?"
+    rf"|[-+]?\d{{1,3}}(?: \d{{3}})+(?:\.\d{{2}})?"
+    rf"|[-+]?{_DIGIT}[\dOIl]*(?:\.\d{{2}})?"
+)
+
+_CUR = r"(?:৳|Tk\.?|BDT|\$|USD|€|EUR|£|GBP|₹|INR)?"
+_LABEL_END = r"\s*[:#]?\s*"
+# Stop a name value before the next known label (OCR sometimes merges lines).
+_NEXT_LABEL = (
+    r"(?=\s+(?:invoice\s*(?:date|number|no\.?)?|customer|supplier|vendor|"
+    r"sub\s*total|tax|vat|grand\s+total|total|currency|"
+    r"bill(?:ed)?\s+to|date)\s*[:#]|$)"
+)
+
+
+def _num(s):
+    """Parse a money/number string; None if unparseable. Never guesses."""
+    if s is None:
+        return None
+    t = str(s).strip()
+    t = re.sub(r"(?i)^(৳|tk\.?|bdt|\$|usd|€|eur|£|gbp|₹|inr)\s*", "", t)
+    t = t.replace(",", "").replace(" ", "")
+    # OCR digit confusions, only inside an otherwise numeric token
+    if re.fullmatch(r"[-+]?[\dOIl.]+", t):
+        t = t.translate(str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1", "|": "1"}))
+    try:
+        return round(float(t), 2)
+    except ValueError:
+        return None
+
+
+def _field(value, confidence, source):
+    return {
+        "value": value,
+        "confidence": confidence if value is not None else 0.0,
+        "source": source if value is not None else None,
+    }
+
+
+_MONTHS = {
+    m: i
+    for i, m in enumerate(
+        ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1
+    )
+}
+
+
+def _normalise_date(raw: str) -> str | None:
+    """Normalise common date formats to ISO YYYY-MM-DD; None if invalid.
+
+    Slash/dash numeric dates are read day-first (BD convention) unless the
+    first part cannot be a day (>31) or the second part cannot be a month.
+    """
+    t = (
+        raw.strip().strip(",").translate(str.maketrans({"O": "0", "o": "0", "s": "5", "S": "5"}))
+        if re.search(r"\d", raw) and not re.search(r"[A-Za-z]{3,}", raw)
+        else raw.strip().strip(",")
+    )
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", t)
+    if m:
+        y, mo, d = map(int, m.groups())
+    else:
+        m = re.fullmatch(r"(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{2,4})", t)
+        if m:
+            a, b, y = map(int, m.groups())
+            d, mo = (a, b) if a <= 31 and b <= 12 else (b, a)
+            if y < 100:
+                y += 2000
+        else:
+            m = re.fullmatch(r"(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\.?,?\s+(\d{4})", t)
+            if m and m.group(2)[:3].lower() in _MONTHS:
+                d, mo, y = int(m.group(1)), _MONTHS[m.group(2)[:3].lower()], int(m.group(3))
+            else:
+                m = re.fullmatch(r"([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})", t)
+                if m and m.group(1)[:3].lower() in _MONTHS:
+                    mo, d, y = _MONTHS[m.group(1)[:3].lower()], int(m.group(2)), int(m.group(3))
+                else:
+                    return None
+    try:
+        return datetime(y, mo, d).strftime("%Y-%m-%d")
+    except ValueError:
+        return None
+
+
+_DATE = (
+    r"([\dO]{4}-[\dOsS]{1,2}-[\dOsS]{1,2}|[\dOsS]{1,2}[/.\-][\dOsS]{1,2}[/.\-][\dOsS]{2,4}"
+    r"|\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\.?,?\s+\d{4}"
+    r"|[A-Za-z]{3,9}\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4})"
+)
+
+# [il1]nvoice / \s* between label words: OCR misreads "I" and drops spaces
+# ("InvoiceNumber:") on blurred scans — both observed in robustness tests.
+PATTERNS = {
+    "invoice_number": [
+        rf"[il1]nvoice\s*(?:no\.?|number|#){_LABEL_END}([A-Za-z0-9][A-Za-z0-9\-/]*)",
+        rf"\bbill\s*(?:no\.?|number|#){_LABEL_END}([A-Za-z0-9][A-Za-z0-9\-/]*)",
+        rf"\breceipt\s*(?:no\.?|number|#){_LABEL_END}([A-Za-z0-9][A-Za-z0-9\-/]*)",
+        r"\binv\s*[:#]\s*([A-Za-z0-9][A-Za-z0-9\-/]*)",
+    ],
+    "invoice_date": [
+        rf"[il1]nvoice\s*date{_LABEL_END}{_DATE}",
+        rf"\b(?:bill\s*)?date{_LABEL_END}{_DATE}",
+        rf"\bdated{_LABEL_END}{_DATE}",
+    ],
+    "supplier_name": [
+        rf"\bsupplier(?:\s*name)?{_LABEL_END}(.+?){_NEXT_LABEL}",
+        rf"\bvendor(?:\s*name)?{_LABEL_END}(.+?){_NEXT_LABEL}",
+        rf"\bsold\s*by{_LABEL_END}(.+?){_NEXT_LABEL}",
+        rf"\bfrom{_LABEL_END}(.+?){_NEXT_LABEL}",
+    ],
+    "customer_name": [
+        rf"\bcustomer(?:\s*name)?{_LABEL_END}(.+?){_NEXT_LABEL}",
+        rf"\bbill(?:ed)?\s*to{_LABEL_END}(.+?){_NEXT_LABEL}",
+        rf"\bbuyer(?:\s*name)?{_LABEL_END}(.+?){_NEXT_LABEL}",
+        rf"\bclient(?:\s*name)?{_LABEL_END}(.+?){_NEXT_LABEL}",
+    ],
+    "subtotal": [
+        rf"\bsub\s*total{_LABEL_END}{_CUR}\s*({MONEY})",
+        rf"\bnet\s*amount{_LABEL_END}{_CUR}\s*({MONEY})",
+    ],
+    "tax": [
+        rf"\btax(?:\s*\(\d+(?:\.\d+)?%\))?{_LABEL_END}{_CUR}\s*({MONEY})",
+        rf"\bvat(?:\s*\(\d+(?:\.\d+)?%\))?{_LABEL_END}{_CUR}\s*({MONEY})",
+        rf"\bgst(?:\s*\(\d+(?:\.\d+)?%\))?{_LABEL_END}{_CUR}\s*({MONEY})",
+    ],
+    "total": [
+        rf"\bgrand\s*total{_LABEL_END}{_CUR}\s*({MONEY})",
+        rf"\btotal\s*(?:due|amount|payable)?{_LABEL_END}{_CUR}\s*({MONEY})",
+        rf"\bamount\s*(?:payable|due){_LABEL_END}{_CUR}\s*({MONEY})",
+        rf"\bbalance\s*due{_LABEL_END}{_CUR}\s*({MONEY})",
+    ],
+    "currency": [
+        r"\bcurrency\s*[:#]?\s*([A-Za-z]{3})\b",
+        r"\b(USD|EUR|GBP|BDT|INR)\b",
+    ],
+}
+NUMERIC = {"subtotal", "tax", "total"}
+_SYMBOL_CURRENCY = {"৳": "BDT", "$": "USD", "€": "EUR", "£": "GBP", "₹": "INR"}
+
+
+def _clean_name(raw: str) -> str:
+    # Blur/low-res OCR drops spaces: "CareHomeServices" -> "Care Home Services"
+    raw = re.sub(r"([a-z])([A-Z])", r"\1 \2", raw)
+    return re.sub(r"\s+", " ", raw).strip(" ,|:-")
+
+
+_ITEM_LABELS = (
+    "description",
+    "item",
+    "items",
+    "subtotal",
+    "sub total",
+    "total",
+    "grand total",
+    "tax",
+    "vat",
+    "invoice",
+    "supplier",
+    "customer",
+    "currency",
+    "amount payable",
+    "balance due",
+)
+
+
+def extract_line_items(text: str) -> list[dict]:
+    """Parse line items in pipe, OCR-pipe (``↓``/``[``/``1``/``/``), ``qty x
+    price = amount``, plain space-separated, and merged-single-line formats."""
+    items = []
+    seen = set()
+
+    def add(desc, qty, price, amt):
+        desc = re.sub(r"\s+", " ", desc).strip(" ,|:-")
+        desc = re.sub(r"(?i)^(usd|eur|gbp|bdt|inr|currency)\s+", "", desc)
+        key = (desc.lower(), qty, price, amt)
+        if (
+            desc
+            and qty is not None
+            and amt is not None
+            and desc.lower() not in _ITEM_LABELS
+            and not any(desc.lower().startswith(lbl) for lbl in _ITEM_LABELS)
+            and key not in seen
+        ):
+            seen.add(key)
+            items.append({"description": desc, "quantity": qty, "unit_price": price, "amount": amt})
+            return True
+        return False
+
+    # Global pipe format — also catches items merged into one OCR line
+    # (rotated scans): "Widget A| 2| 50.00| 100.00 Widget B | 1 | ..."
+    for m in re.finditer(
+        rf"([A-Za-z][A-Za-z0-9 .\-]*?)\s*[|↓]\s*({_DIGIT}[\dOIl]*)\s*[|↓]\s*"
+        rf"({_DIGIT}[\dOIl,]*\.\d{{2}})\s*[|↓]\s*({_DIGIT}[\dOIl,]*\.\d{{2}})",
+        text,
+    ):
+        add(m.group(1), _num(m.group(2)), _num(m.group(3)), _num(m.group(4)))
+    sep = r"[|↓\[\]Il!/丨]"
+    for line in text.splitlines():
+        line = re.sub(r"(?<=\d)\s1\s(?=\d)", " | ", line)
+        line = re.sub(r"(?<=[A-Za-z])\s1\s(?=\d)", " | ", line)
+        line = line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in re.split(sep, line)]
+        parts = [p for p in parts if p != ""]
+        if len(parts) == 4 and re.search(r"[A-Za-z]", parts[0]):
+            if add(parts[0], _num(parts[1]), _num(parts[2]), _num(parts[3])):
+                continue
+        m = re.match(
+            rf"(?:[-*•]\s*)?(.+?)\s+({_DIGIT}[\dOIl]*(?:\.\d+)?)\s*[x×]\s*"
+            rf"({_DIGIT}[\dOIl,]*\.\d{{2}})\s*=\s*({_DIGIT}[\dOIl,]*\.\d{{2}})\s*$",
+            line,
+        )
+        if m and re.search(r"[A-Za-z]", m.group(1)):
+            if add(m.group(1), _num(m.group(2)), _num(m.group(3)), _num(m.group(4))):
+                continue
+        # Generic: description, then qty / price / amount separated by any
+        # OCR-mangled separator run ("Widget A | 2 1 50.00 | 100.00").
+        m = re.match(
+            rf"(?:[-*•]\s*)?([A-Za-z][A-Za-z0-9 .\-]*?)[\s|↓\[\]/1Il!]+"
+            rf"({_DIGIT}[\dOIl]*)[\s|↓\[\]/Il!丨]+"
+            rf"({_DIGIT}[\dOIl,]*\.\d{{2}})[\s|↓\[\]/Il!丨]+"
+            rf"({_DIGIT}[\dOIl,]*\.\d{{2}})\s*$",
+            line,
+        )
+        if m:
+            add(m.group(1), _num(m.group(2)), _num(m.group(3)), _num(m.group(4)))
+    return items
+
+
+def llm_fallback(text: str, missing_fields: list[str]) -> dict:
+    """Free local LLM fallback (Ollama), guarded — see ``llm_local.py``.
+
+    Disabled by default (``LLM_FALLBACK=disabled``), no paid API, no key.
+    Returns only *grounded* values (literally present in the source text);
+    ungrounded model output is rejected. Any failure returns {} so missing
+    fields remain null (never invented).
+    """
+    from . import llm_local
+
+    outcome = llm_local.query_llm(text, missing_fields)
+    grounded = {}
+    for f, v in outcome["values"].items():
+        accepted = llm_local.ground_value(f, v, text)
+        if accepted is not None:
+            grounded[f] = accepted
+    return grounded
+
+
+def extract_invoice(text: str) -> dict:
+    """Extract structured invoice fields from text.
+
+    Returns flat field values plus ``line_items`` and ``_field_meta``
+    (per-field value/confidence/source). Missing fields are None.
+    """
+    fields = {}
+    for name, pats in PATTERNS.items():
+        value, conf = None, 0.0
+        for i, p in enumerate(pats):
+            m = re.search(p, text, re.IGNORECASE | re.MULTILINE)
+            if not m:
+                continue
+            raw = m.group(1).strip().strip(",")
+            if name in NUMERIC:
+                value = _num(raw)
+            elif name == "invoice_date":
+                value = _normalise_date(raw)
+            elif name == "currency":
+                value = raw.upper() if raw.upper() in ("USD", "EUR", "GBP", "BDT", "INR") else None
+            elif name in ("supplier_name", "customer_name"):
+                value = _clean_name(raw) or None
+            elif name == "invoice_number":
+                # OCR reads the I in INV as 1/l: "1NV-2026-001" -> "INV-2026-001"
+                value = re.sub(r"^[1l](?=NV[-/])", "I", raw, flags=re.IGNORECASE)
+            else:
+                value = raw
+            if value is not None:
+                conf = 0.95 if i == 0 or (name == "total" and i == 1) else 0.85
+                break
+        fields[name] = _field(value, conf, "regex")
+    # Currency from symbol if no explicit code was found (e.g. "Total: ৳1,200")
+    if fields["currency"]["value"] is None:
+        for symbol, code in _SYMBOL_CURRENCY.items():
+            if symbol in text:
+                fields["currency"] = _field(code, 0.80, "currency_symbol")
+                break
+        else:
+            if re.search(r"\bTk\.?\s*[\d,]", text):
+                fields["currency"] = _field("BDT", 0.80, "currency_symbol")
+    items = extract_line_items(text)
+    # Free local LLM fallback: only for missing / low-confidence fields,
+    # grounded values only, never overwrites a rule-extracted value.
+    from . import llm_local
+
+    ask = [k for k, v in fields.items() if v["value"] is None or v["confidence"] < 0.9]
+    llm_info = {"status": "disabled" if not llm_local.enabled() else "not_needed"}
+    if llm_local.enabled() and ask:
+        outcome = llm_local.query_llm(text, ask)
+        filled, rejected, conflicts = [], [], []
+        for k in ask:
+            raw = outcome["values"].get(k)
+            if raw is None:
+                continue
+            accepted = llm_local.ground_value(k, raw, text)
+            if accepted is None:
+                rejected.append(k)  # hallucinated/ungrounded -> dropped
+                continue
+            if fields[k]["value"] is None:
+                fields[k] = _field(accepted, 0.60, "llm_local")
+                filled.append(k)
+            elif str(fields[k]["value"]).lower() != str(accepted).lower():
+                conflicts.append(k)  # rule value stays; human reviews
+        llm_info = {
+            "status": outcome["status"],
+            "model": outcome.get("model"),
+            "latency_ms": outcome.get("latency_ms"),
+            "asked_fields": ask,
+            "filled_fields": filled,
+            "rejected_ungrounded_fields": rejected,
+            "conflict_fields": conflicts,
+        }
+    result = {k: v["value"] for k, v in fields.items()}
+    result["line_items"] = items
+    result["_field_meta"] = fields
+    result["_llm"] = llm_info
+    return result

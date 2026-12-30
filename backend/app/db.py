@@ -1,0 +1,236 @@
+"""SQLite storage with indexes, processing history and correction audit.
+
+Schema is PostgreSQL-ready: plain types, JSON stored as TEXT, no SQLite-only
+functions in queries. ``init_db`` is idempotent and applies the small
+in-place migration (invoice_number column) for databases created by earlier
+versions — see README "Database" section.
+"""
+
+import json
+import os
+import sqlite3
+import threading
+import uuid
+from datetime import UTC, datetime
+
+DB_PATH = os.getenv("DATABASE_PATH", os.path.join(os.path.dirname(__file__), "..", "data.db"))
+_lock = threading.Lock()
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS documents (
+  id TEXT PRIMARY KEY, filename TEXT NOT NULL, file_type TEXT, size_bytes INTEGER,
+  status TEXT NOT NULL DEFAULT 'queued',          -- queued|processing|completed|failed
+  invoice_number TEXT,
+  extracted_text TEXT, result_json TEXT, validation_errors TEXT,
+  manual_review INTEGER NOT NULL DEFAULT 0, error TEXT, processing_meta TEXT,
+  ai_decision_json TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS processing_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, document_id TEXT NOT NULL,
+  event TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_documents_status ON documents(status);
+CREATE INDEX IF NOT EXISTS idx_documents_created ON documents(created_at);
+CREATE INDEX IF NOT EXISTS idx_documents_manual_review ON documents(manual_review);
+CREATE INDEX IF NOT EXISTS idx_history_document ON processing_history(document_id);
+"""
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def conn() -> sqlite3.Connection:
+    c = sqlite3.connect(DB_PATH)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def init_db() -> None:
+    """Create tables/indexes if needed; migrate older databases in place."""
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    with _lock, conn() as c:
+        c.executescript(SCHEMA)
+        cols = {r[1] for r in c.execute("PRAGMA table_info(documents)")}
+        if "invoice_number" not in cols:  # migration from the first MVP schema
+            c.execute("ALTER TABLE documents ADD COLUMN invoice_number TEXT")
+            for row in c.execute(
+                "SELECT id, result_json FROM documents WHERE result_json IS NOT NULL"
+            ):
+                try:
+                    number = json.loads(row[1]).get("invoice_number")
+                except Exception:
+                    number = None
+                if number:
+                    c.execute("UPDATE documents SET invoice_number=? WHERE id=?", (number, row[0]))
+        if "ai_decision_json" not in cols:  # migration: Articul8 advisory layer
+            c.execute("ALTER TABLE documents ADD COLUMN ai_decision_json TEXT")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_documents_invoice ON documents(invoice_number)")
+
+
+def _history(c, doc_id: str, event: str, detail: str | None = None) -> None:
+    c.execute(
+        "INSERT INTO processing_history(document_id,event,detail,created_at) VALUES(?,?,?,?)",
+        (doc_id, event, detail, _now()),
+    )
+
+
+def create_document(filename: str, size: int) -> str:
+    doc_id, now = str(uuid.uuid4()), _now()
+    with _lock, conn() as c:
+        c.execute(
+            "INSERT INTO documents(id,filename,file_type,size_bytes,created_at,"
+            "updated_at) VALUES(?,?,?,?,?,?)",
+            (doc_id, filename, os.path.splitext(filename)[1].lower(), size, now, now),
+        )
+        _history(c, doc_id, "queued")
+    return doc_id
+
+
+def update_document(doc_id: str, **kw) -> None:
+    """Update fields, keep invoice_number column in sync, record history."""
+    if "result_json" in kw and kw["result_json"]:
+        try:
+            kw["invoice_number"] = json.loads(kw["result_json"]).get("invoice_number")
+        except Exception:
+            pass
+    kw["updated_at"] = _now()
+    cols = ", ".join(f"{k}=?" for k in kw)
+    with _lock, conn() as c:
+        c.execute(f"UPDATE documents SET {cols} WHERE id=?", (*kw.values(), doc_id))
+        _history(c, doc_id, kw.get("status", "updated"), kw.get("error"))
+
+
+def record_event(doc_id: str, event: str, detail: str | None = None) -> None:
+    """Append an audit/history event (e.g. manual correction) for a document."""
+    with _lock, conn() as c:
+        _history(c, doc_id, event, detail)
+
+
+def get_document(doc_id: str) -> dict | None:
+    with conn() as c:
+        r = c.execute("SELECT * FROM documents WHERE id=?", (doc_id,)).fetchone()
+    return _row(r) if r else None
+
+
+def list_documents(
+    limit: int = 200, offset: int = 0, status: str | None = None, manual_review: bool | None = None
+) -> list[dict]:
+    """Newest first, with optional status/manual-review filters + pagination."""
+    where, params = [], []
+    if status:
+        where.append("status=?")
+        params.append(status)
+    if manual_review is not None:
+        where.append("manual_review=?")
+        params.append(int(manual_review))
+    sql = "SELECT * FROM documents"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
+    with conn() as c:
+        return [_row(r) for r in c.execute(sql, (*params, limit, offset))]
+
+
+def count_documents(status: str | None = None, manual_review: bool | None = None) -> int:
+    where, params = [], []
+    if status:
+        where.append("status=?")
+        params.append(status)
+    if manual_review is not None:
+        where.append("manual_review=?")
+        params.append(int(manual_review))
+    sql = "SELECT COUNT(*) FROM documents"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    with conn() as c:
+        return c.execute(sql, params).fetchone()[0]
+
+
+def stats() -> dict:
+    """Aggregate counts for the dashboard / stats endpoint.
+
+    Includes advisory-AI (Articul8) agreement statistics when decisions
+    exist; ``ai_agreement_rate`` is None until at least one routing
+    decision has an agreement value (never a fabricated 0/100%).
+    """
+    with conn() as c:
+        by_status = {
+            r[0]: r[1] for r in c.execute("SELECT status, COUNT(*) FROM documents GROUP BY status")
+        }
+        review = c.execute("SELECT COUNT(*) FROM documents WHERE manual_review=1").fetchone()[0]
+        total = c.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+        ai_rows = c.execute(
+            "SELECT ai_decision_json FROM documents WHERE ai_decision_json IS NOT NULL"
+        ).fetchall()
+    ai = {
+        "decisions": 0,
+        "routing_agreements": 0,
+        "routing_disagreements": 0,
+        "abstentions": 0,
+        "manual_review_raised": 0,
+        "ai_agreement_rate": None,
+    }
+    for (raw,) in ai_rows:
+        try:
+            d = json.loads(raw)
+        except Exception:
+            continue
+        if d.get("status") in (None, "disabled", "stale_after_correction"):
+            continue
+        ai["decisions"] += 1
+        routing = d.get("routing") or {}
+        if routing.get("agreement") is True:
+            ai["routing_agreements"] += 1
+        elif routing.get("agreement") is False:
+            ai["routing_disagreements"] += 1
+        if routing.get("abstain") or (d.get("document_type") or {}).get("abstain"):
+            ai["abstentions"] += 1
+        if d.get("manual_review_raised"):
+            ai["manual_review_raised"] += 1
+    judged = ai["routing_agreements"] + ai["routing_disagreements"]
+    if judged:
+        ai["ai_agreement_rate"] = round(ai["routing_agreements"] / judged, 4)
+    return {"total": total, "by_status": by_status, "manual_review": review, "ai": ai}
+
+
+def documents_by_invoice(invoice_number: str, exclude_id: str | None = None) -> list[dict]:
+    with conn() as c:
+        rows = c.execute(
+            "SELECT * FROM documents WHERE invoice_number=? AND id!=?",
+            (invoice_number, exclude_id or ""),
+        ).fetchall()
+    return [_row(r) for r in rows]
+
+
+def invoice_numbers(exclude_id: str | None = None) -> set:
+    with conn() as c:
+        rows = c.execute(
+            "SELECT DISTINCT invoice_number FROM documents "
+            "WHERE invoice_number IS NOT NULL AND id!=?",
+            (exclude_id or "",),
+        ).fetchall()
+    return {r[0] for r in rows}
+
+
+def history(doc_id: str) -> list[dict]:
+    """Processing + correction audit trail for one document, oldest first."""
+    with conn() as c:
+        rows = c.execute(
+            "SELECT event, detail, created_at FROM processing_history "
+            "WHERE document_id=? ORDER BY id",
+            (doc_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _row(r) -> dict:
+    d = dict(r)
+    for src, dst in (
+        ("result_json", "result"),
+        ("validation_errors", "errors"),
+        ("processing_meta", "meta"),
+        ("ai_decision_json", "ai_decision"),
+    ):
+        d[dst] = json.loads(d.pop(src)) if d.get(src) else None
+    d["manual_review"] = bool(d["manual_review"])
+    return d
