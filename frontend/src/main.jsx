@@ -21,6 +21,7 @@ const FIELDS = ['invoice_number', 'invoice_date', 'due_date', 'po_number',
   'shipping_charge', 'total', 'amount_paid', 'balance_due', 'currency', 'payment_terms']
 const NUMERIC = ['subtotal', 'tax', 'total', 'discount', 'shipping_charge',
   'amount_paid', 'balance_due']
+const REQUIRED = ['invoice_number', 'invoice_date', 'supplier_name', 'total']
 const PAGE_SIZE = 50
 
 const css = `
@@ -45,6 +46,7 @@ const css = `
                           border: 1px solid #b9c7d6; background: #fff; }
   button { cursor: pointer; background: #1668b4; color: #fff; border-color: #1668b4; }
   button.secondary { background: #fff; color: #1668b4; }
+  button.danger { background: #b42318; border-color: #b42318; color: #fff; }
   button:disabled { opacity: .55; cursor: wait; }
   button:focus-visible, input:focus-visible, select:focus-visible,
   tr[tabIndex]:focus-visible { outline: 3px solid #7db8e8; outline-offset: 1px; }
@@ -156,6 +158,16 @@ function ReviewModal({ doc, onClose, onSaved, onNext, hasNext }) {
   const [values, setValues] = useState({})
   const [saving, setSaving] = useState(false)
   const [msg, setMsg] = useState('')
+  const [newField, setNewField] = useState('')
+  const [newValue, setNewValue] = useState('')
+  const patchField = async (field, value, action = 'set') => {
+    const updated = await api(`/documents/${doc.id}/correct`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ field, value, action }),
+    })
+    await onSaved(updated)
+    return updated
+  }
   const closeRef = useRef(null)
   const ext = (doc.filename.split('.').pop() || '').toLowerCase()
   const isImage = ['jpg', 'jpeg', 'png', 'tiff', 'tif'].includes(ext)
@@ -252,6 +264,27 @@ function ReviewModal({ doc, onClose, onSaved, onNext, hasNext }) {
                     onChange={e => setValues({ ...values, [f]: e.target.value })} />
                 </label>
               </div>))}
+            <h3>Fields in this document</h3>
+            {Object.entries(doc.result?.extra_fields || {}).map(([k, v]) => (
+              <div className="problem" key={'dyn-' + k}>
+                <b>{k}</b>: {v}{' '}
+                <button className="secondary" onClick={async () => {
+                  try { await patchField(k, null, 'remove') } catch (e) { setMsg(e.message) }
+                }}>Remove field</button>
+              </div>))}
+            <div className="row">
+              <input placeholder="New field name" value={newField}
+                onChange={e => setNewField(e.target.value)} aria-label="New field name" />
+              <input placeholder="Value" value={newValue}
+                onChange={e => setNewValue(e.target.value)} aria-label="New field value" />
+              <button className="secondary" disabled={!newField.trim() || !newValue.trim()}
+                onClick={async () => {
+                  try {
+                    await patchField(newField.trim(), newValue.trim())
+                    setNewField(''); setNewValue('')
+                  } catch (e) { setMsg(e.message) }
+                }}>Add field</button>
+            </div>
             {msg && <p role="alert">{msg}</p>}
             <div className="row">
               <button onClick={save} disabled={saving}>
@@ -289,6 +322,10 @@ function App() {
   const [searching, setSearching] = useState(false)
   const [reviewId, setReviewId] = useState(null)
   const [checked, setChecked] = useState(() => new Set())
+  const [confirmClear, setConfirmClear] = useState(false)
+  const [clearText, setClearText] = useState('')
+  const [newField, setNewField] = useState('')
+  const [newValue, setNewValue] = useState('')
   const selectAllRef = useRef(null)
   const fileRef = useRef(null)
   const detailRef = useRef(null)
@@ -414,6 +451,42 @@ function App() {
       })
       setEdit({ ...edit, [field]: '' })
       await Promise.all([load(), refreshSelected(selected.id)])
+    } catch (e) { setError(e.message) }
+  }
+
+  const patchField = async (field, value, action = 'set') => {
+    try {
+      await api(`/documents/${selected.id}/correct`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ field, value, action }),
+      })
+      await Promise.all([load(), refreshSelected(selected.id)])
+    } catch (e) { setError(e.message) }
+  }
+
+  const deleteSelected = async () => {
+    if (!checked.size) return
+    if (!window.confirm(`Delete ${checked.size} selected record(s)? This cannot be undone.`)) return
+    try {
+      await api('/documents/delete-selected', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: [...checked] }),
+      })
+      setChecked(new Set())
+      if (selectedId && checked.has(selectedId)) setSelectedId(null)
+      await load()
+    } catch (e) { setError(e.message) }
+  }
+
+  const clearAll = async () => {
+    try {
+      await api('/documents', {
+        method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: true }),
+      })
+      setConfirmClear(false); setClearText('')
+      setChecked(new Set()); setSelectedId(null); setDocs([]); setTotal(0)
+      await load()
     } catch (e) { setError(e.message) }
   }
 
@@ -546,6 +619,11 @@ function App() {
           {checked.size > 0 && (
             <button className="secondary" onClick={() => setChecked(new Set())}>
               Clear selection</button>)}
+          <button className="danger" disabled={checked.size === 0} onClick={deleteSelected}>
+            Delete selected ({checked.size})</button>
+          <button className="danger" disabled={!stats?.total}
+            onClick={() => setConfirmClear(true)}>
+            Clear all records ({stats?.total ?? 0})</button>
         </div>
         {searching && <p className="muted">{docs.length} search result(s)</p>}
       </section>
@@ -577,12 +655,14 @@ function App() {
               <div className="scroll"><table>
                 <thead><tr><th>Field</th><th>Value</th><th>Confidence</th>
                   <th className="hide">Source</th><th>Correct value</th></tr></thead>
-                <tbody>{FIELDS.map(f => {
+                <tbody>{FIELDS.filter(f =>
+                  selected.result[f] != null || REQUIRED.includes(f)).map(f => {
                   const meta = selected.result._field_meta?.[f] || {}
                   const conf = meta.confidence ?? 0
                   return (
                     <tr key={f}>
-                      <td><b>{f}</b></td>
+                      <td><b>{f}</b>{selected.result[f] == null &&
+                        <> <span className="badge b-review">missing — required</span></>}</td>
                       <td>{selected.result[f] ?? <span className="muted">null</span>}</td>
                       <td><div className="conf" role="img" aria-label={`confidence ${conf}`}>
                         <div style={{ width: `${Math.round(conf * 100)}%` }} /></div>
@@ -590,17 +670,38 @@ function App() {
                       <td className="hide muted">{meta.source ?? '—'}</td>
                       <td><label className="muted">New {f} <input value={edit[f] || ''}
                         onChange={e => setEdit({ ...edit, [f]: e.target.value })} /></label>{' '}
-                        <button className="secondary" onClick={() => correct(f)}>Save</button></td>
+                        <button className="secondary" onClick={() => correct(f)}>Save</button>{' '}
+                        {selected.result[f] != null && (
+                          <button className="secondary"
+                            onClick={() => patchField(f, null, 'remove')}>Remove</button>)}</td>
                     </tr>)
                 })}</tbody>
               </table></div>
-              {selected.result.extra_fields &&
-                Object.keys(selected.result.extra_fields).length > 0 && (<>
-                <h3>Extra fields</h3>
+              <h3>Extra fields (dynamic — only what this document has)</h3>
+              {Object.keys(selected.result.extra_fields || {}).length > 0 ? (
                 <div className="scroll"><table><tbody>
                   {Object.entries(selected.result.extra_fields).map(([k, v]) => (
-                    <tr key={k}><td><b>{k}</b></td><td>{v}</td></tr>))}
-                </tbody></table></div></>)}
+                    <tr key={k}><td><b>{k}</b></td><td>{v}</td>
+                      <td><label className="muted">New {k} <input value={edit[k] || ''}
+                        onChange={e => setEdit({ ...edit, [k]: e.target.value })} /></label>{' '}
+                        <button className="secondary"
+                          onClick={() => patchField(k, edit[k])}>Save</button>{' '}
+                        <button className="secondary"
+                          onClick={() => patchField(k, null, 'remove')}>Remove field</button></td>
+                    </tr>))}
+                </tbody></table></div>
+              ) : <p className="muted">No extra fields in this document.</p>}
+              <div className="row">
+                <input placeholder="New field name (e.g. ব্যাংক)" value={newField}
+                  onChange={e => setNewField(e.target.value)} aria-label="New field name" />
+                <input placeholder="Value" value={newValue}
+                  onChange={e => setNewValue(e.target.value)} aria-label="New field value" />
+                <button className="secondary" disabled={!newField.trim() || !newValue.trim()}
+                  onClick={async () => {
+                    await patchField(newField.trim(), newValue.trim())
+                    setNewField(''); setNewValue('')
+                  }}>Add field</button>
+              </div>
               <h3>Line items</h3>
               {selected.result.line_items?.length ? (
                 <div className="scroll"><table>
@@ -660,6 +761,24 @@ function App() {
                 {loadingMore ? 'Loading…' : 'Load more'}</button>)}
           </div>)}
       </section>
+
+      {confirmClear && (
+        <div className="modal-backdrop" onClick={() => setConfirmClear(false)}>
+          <div className="modal" role="dialog" aria-modal="true" aria-label="Clear all records"
+               style={{ maxWidth: 520 }} onClick={e => e.stopPropagation()}>
+            <h2>Clear all records?</h2>
+            <p>This permanently deletes <b>{stats?.total ?? 0} document(s)</b>, their
+               history and original files. This cannot be undone.
+               Type <b>CLEAR</b> to confirm.</p>
+            <div className="row">
+              <input value={clearText} onChange={e => setClearText(e.target.value)}
+                placeholder="CLEAR" aria-label="Type CLEAR to confirm" autoFocus />
+              <button className="danger" disabled={clearText !== 'CLEAR'} onClick={clearAll}>
+                Delete all {stats?.total ?? 0} records</button>
+              <button className="secondary" onClick={() => setConfirmClear(false)}>Cancel</button>
+            </div>
+          </div>
+        </div>)}
 
       {reviewDoc && (
         <ReviewModal key={reviewDoc.id + ':' + (reviewDoc.errors?.length || 0)} doc={reviewDoc} onClose={() => setReviewId(null)}
