@@ -64,6 +64,11 @@
       on dev host: real ben+eng download + Bangla sample OCR via project
       tessdata. Windows winget/UAC path untested on a real Windows PC.
 
+- [x] Bangla/English position merge + recharge labels + dynamic fields
+      (add/remove, union-column export) + clear-all/delete-selected;
+      synthetic recharge sample extracts correctly, degraded 13/13,
+      Bangla eval 92.86% (supplier conjunct misread in 3/6 variants).
+
 ## Provided but untested (honest)
 - [ ] Docker + docker-compose (no Docker on dev host; YAML validated)
 - [ ] GitHub CI workflow (YAML validated; not run on GitHub, no push made)

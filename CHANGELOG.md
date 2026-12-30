@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.6.0 — Bangla/English OCR merge, dynamic fields, clear-all (2026-12-30)
+- Bangla/mixed screenshots no longer come out as garbage: RapidOCR and
+  Tesseract ben+eng (original psm6/psm4 + grayscale-upscale variants for
+  coloured UI headers) are merged by bounding-box position — Bangla in
+  its place, English/numbers in theirs, reading order preserved, no
+  duplicated lines. Scoring credits Bangla script and penalises CJK
+  garbage tokens. Clean English invoices keep the fast path.
+- Receipt/recharge extraction: পরিমাণ/খরচ/চার্জ/ট্রানজেকশন আইডি/সময়/
+  প্রাপক labels, Bangla month dates, ৳ misreads (t/$/৮/চ) -> BDT.
+  Synthetic recharge screenshot sample (`samples/sample-bangla-recharge.png`)
+  extracts total 160, date 2026-11-16, transaction 76BQY54T.
+- Dynamic fields: every label/value pair a document has becomes a field
+  (unknown/Bangla labels preserved); detail shows present fields +
+  missing required; add/remove custom fields in detail/review via the
+  correction API (audit-logged); CSV export columns = union of fields
+  present (blank where absent, extracted_text last); search covers
+  dynamic values.
+- Clear all records (type-CLEAR confirm, count shown) + Delete selected:
+  documents, history and originals removed; workers never recreate
+  deleted documents. Backend DELETE /documents (confirm required) and
+  POST /documents/delete-selected, API-key consistent.
+
 ## 1.5.0 — Selection export + Bangla OCR auto-setup (2026-12-30)
 - Selection export: tick rows (or select-all-on-page) and export only the
   selected documents to CSV/JSON (`GET /export?ids=id1,id2`, max 5000 ids,

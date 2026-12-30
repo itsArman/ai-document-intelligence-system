@@ -203,9 +203,15 @@ uploads in `backend/uploads/` (`UPLOAD_DIR`). Schema, ERD and indexes:
 ## Bangla OCR, fields, limits, export
 - **Bangla (বাংলা) invoices:** extraction understands Bangla labels
   (ইনভয়েস নম্বর, তারিখ, সরবরাহকারী, ক্রেতা, উপমোট, ভ্যাট, সর্বমোট…),
-  Bangla digits (০-৯) and টাকা/৳ → BDT. For scanned Bangla, **Tesseract
-  with the `ben` traineddata** runs as a `ben+eng` pass when the English
-  OCR result is weak; easy setup installs it automatically (see above),
+  Bangla digits (০-৯), Bangla month names (16 নভেম্বর 2026 → 2026-11-16),
+  receipt/recharge labels (পরিমাণ, খরচ, ট্রানজেকশন আইডি, সময়, প্রাপক)
+  and টাকা/৳ → BDT (incl. ৳ misread as t/$/৮/চ before an amount). For
+  scanned Bangla/mixed screenshots, **Tesseract `ben+eng` and RapidOCR
+  are merged by position** — Bangla stays Bangla in its place,
+  English/numbers stay English in theirs, original order preserved
+  (e.g. `পরিমাণ ৳160.00`, `ট্রানজেকশন আইডি 76BQY54T`); clean English
+  invoices keep the single-pass fast path. Easy setup installs Tesseract
+  automatically (see above),
   and the backend auto-detects project-local `tessdata/` even when
   started manually. Without it the system still works (English OCR +
   Bangla digital-text extraction) and `/health` reports
@@ -216,8 +222,15 @@ uploads in `backend/uploads/` (`UPLOAD_DIR`). Schema, ERD and indexes:
   can be misread by ben+eng — flagged for review, never silently fixed.
 - **Fields:** invoice number/date, due date, PO number, supplier/customer
   (+ address, phone, email, tax id), subtotal, tax, discount, shipping,
-  total, amount paid, balance due, currency, payment terms, line items,
-  plus `extra_fields` for any other `label: value` pairs. Missing = null.
+  total, amount paid, balance due, currency, payment terms, line items.
+  **Dynamic schema:** a document keeps however many fields it actually
+  has — every other label/value pair (colon or screenshot-style, Bangla
+  labels preserved, e.g. ব্যাংক, মোবাইল নম্বর) becomes its own field in
+  `extra_fields`/`fields`; absent fields simply don't exist for that
+  document (detail view shows present fields + missing required ones).
+  In detail/review you can **add a custom field** and **remove a field**
+  (`PATCH /documents/{id}/correct` with `action: set|remove`, audit-logged).
+  Missing structured values = null, never invented.
   Validation math: total = subtotal + tax - discount + shipping.
 - **Limits (env-configurable):** `MAX_FILES_PER_UPLOAD=2000`,
   `MAX_UPLOAD_MB=25` per file, `WORKER_CONCURRENCY` parallel workers
@@ -230,7 +243,16 @@ uploads in `backend/uploads/` (`UPLOAD_DIR`). Schema, ERD and indexes:
   and the full `extracted_text`. Or tick rows (select-all-on-page
   included; selection survives pagination/polling) and **Export
   selected** — `GET /export?format=csv&ids=id1,id2`, max 5000 ids,
-  unknown ids ignored, empty/over-cap selection is a 400.
+  unknown ids ignored, empty/over-cap selection is a 400. CSV columns are
+  the **union of all fields present** across the exported documents (core
+  columns first, dynamic fields sorted, blank where a document lacks a
+  field, `extracted_text` last); JSON carries each document's `fields`
+  object as-is. Search covers dynamic field values too.
+- **Delete:** **Delete selected** removes ticked records; **Clear all
+  records** (type CLEAR to confirm) deletes every document, history and
+  original file (`DELETE /documents` with `{"confirm": true}`;
+  `POST /documents/delete-selected`). Queued/processing jobs for deleted
+  documents finish harmlessly without recreating them.
 - **Manual review popup:** clicking MANUAL REVIEW opens the original
   document beside the exact problem sections (missing/mismatch math/
   duplicate/cross-verify/low-confidence), editable in place; fixing and
