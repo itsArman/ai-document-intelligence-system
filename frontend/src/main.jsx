@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 
-// Optional API key (only needed when backend API_KEY is set): VITE_API_KEY
-const API_KEY = import.meta.env.VITE_API_KEY || ''
-const headers = (extra = {}) => ({ ...(API_KEY ? { 'X-API-Key': API_KEY } : {}), ...extra })
+// No access key/auth by design: reviewers run this with zero credentials
+// (see SECURITY.md). Security guards are server-side and always on.
+const headers = (extra = {}) => ({ ...extra })
 
 async function api(path, options = {}) {
   const res = await fetch('/api' + path, { ...options, headers: headers(options.headers) })
@@ -60,6 +60,7 @@ const css = `
   .b-completed { background: #dff3e2; color: #14632b; }
   .b-processing, .b-queued { background: #fff1cf; color: #7a5600; }
   .b-failed { background: #fbdcdc; color: #8c1d1d; }
+  .b-quarantined { background: #3b0a0a; color: #ffd7d7; }
   .b-review { background: #f3e2fd; color: #5b21b6; }
   .b-ai { background: #e0ecfd; color: #144a8c; }
   .ai-panel { border: 1px solid #bcd3f2; background: #f4f8fe; border-radius: 8px;
@@ -557,7 +558,8 @@ function App() {
              : health.bangla_ocr?.reason === 'ben_data_missing'
                ? 'not ready — Bengali (ben) data missing; restart via START to auto-download it'
                : 'not ready — Tesseract not installed; restart via START to auto-install it'}</b>.
-           {' '}Workers: <b>{health.worker_concurrency}</b>, max <b>{health.max_files_per_upload}</b> files/upload.</>}</p>
+           {' '}Workers: <b>{health.worker_concurrency}</b>, max <b>{health.max_files_per_upload}</b> files/upload.
+           {' '}Security guard: <b>on</b> (upload quarantine, headers, rate limit; no access key by design).</>}</p>
       </header>
 
       {error && <div className="error" role="alert">{error}</div>}
@@ -567,6 +569,7 @@ function App() {
         <div className="card"><div className="num">{stats?.by_status?.completed ?? 0}</div><div className="lbl">Completed</div></div>
         <div className="card"><div className="num">{(stats?.by_status?.processing ?? 0) + (stats?.by_status?.queued ?? 0)}</div><div className="lbl">Processing / queued</div></div>
         <div className="card"><div className="num">{stats?.by_status?.failed ?? 0}</div><div className="lbl">Failed</div></div>
+        <div className="card"><div className="num">{stats?.by_status?.quarantined ?? 0}</div><div className="lbl">Quarantined (security)</div></div>
         <div className="card"><div className="num">{stats?.manual_review ?? 0}</div><div className="lbl">Manual review</div></div>
         <div className="card"><div className="num">{stats?.ai?.ai_agreement_rate != null
           ? `${Math.round(stats.ai.ai_agreement_rate * 100)}%` : '—'}</div>
@@ -603,7 +606,7 @@ function App() {
           <button onClick={search}>Search</button>
           <label>Status <select value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
             <option value="">All</option><option>queued</option><option>processing</option>
-            <option>completed</option><option>failed</option>
+            <option>completed</option><option>failed</option><option>quarantined</option>
           </select></label>
           <label><input type="checkbox" checked={reviewOnly}
             onChange={e => setReviewOnly(e.target.checked)} /> Manual review only</label>
