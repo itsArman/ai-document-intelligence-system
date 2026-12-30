@@ -98,14 +98,18 @@ def update_document(doc_id: str, **kw) -> None:
     kw["updated_at"] = _now()
     cols = ", ".join(f"{k}=?" for k in kw)
     with _lock, conn() as c:
-        c.execute(f"UPDATE documents SET {cols} WHERE id=?", (*kw.values(), doc_id))
-        _history(c, doc_id, kw.get("status", "updated"), kw.get("error"))
+        cur = c.execute(f"UPDATE documents SET {cols} WHERE id=?", (*kw.values(), doc_id))
+        # A worker finishing after the document was deleted (clear-all)
+        # must not recreate it or leave orphan history behind.
+        if cur.rowcount:
+            _history(c, doc_id, kw.get("status", "updated"), kw.get("error"))
 
 
 def record_event(doc_id: str, event: str, detail: str | None = None) -> None:
     """Append an audit/history event (e.g. manual correction) for a document."""
     with _lock, conn() as c:
-        _history(c, doc_id, event, detail)
+        if c.execute("SELECT 1 FROM documents WHERE id=?", (doc_id,)).fetchone():
+            _history(c, doc_id, event, detail)
 
 
 def get_document(doc_id: str) -> dict | None:
@@ -268,3 +272,58 @@ def delete_document(doc_id: str) -> None:
     with _lock, conn() as c:
         c.execute("DELETE FROM processing_history WHERE document_id=?", (doc_id,))
         c.execute("DELETE FROM documents WHERE id=?", (doc_id,))
+
+
+def delete_documents(ids: list[str]) -> list[dict]:
+    """Delete the given documents + history; return the deleted rows
+    (id/filename) so the caller can remove stored originals."""
+    deleted = documents_by_ids(ids)
+    if not deleted:
+        return []
+    with _lock, conn() as c:
+        for i in range(0, len(ids), 500):
+            chunk = ids[i : i + 500]
+            marks = ",".join("?" * len(chunk))
+            c.execute(f"DELETE FROM processing_history WHERE document_id IN ({marks})", chunk)
+            c.execute(f"DELETE FROM documents WHERE id IN ({marks})", chunk)
+    return [{"id": d["id"], "filename": d["filename"]} for d in deleted]
+
+
+def delete_all_documents() -> list[dict]:
+    """Clear every record (documents + history); return deleted rows."""
+    with conn() as c:
+        rows = [
+            {"id": r[0], "filename": r[1]} for r in c.execute("SELECT id, filename FROM documents")
+        ]
+    with _lock, conn() as c:
+        c.execute("DELETE FROM processing_history")
+        c.execute("DELETE FROM documents")
+    return rows
+
+
+def dynamic_field_names(ids: list[str] | None = None) -> list[str]:
+    """Sorted union of dynamic (extra) field names across documents —
+    CSV export columns are built from this so every field a document
+    actually has gets a column, blank where a document lacks it."""
+    names = set()
+    with conn() as c:
+        if ids is None:
+            rows = c.execute(
+                "SELECT result_json FROM documents WHERE result_json IS NOT NULL"
+            ).fetchall()
+        else:
+            rows = []
+            for i in range(0, len(ids), 500):
+                chunk = ids[i : i + 500]
+                marks = ",".join("?" * len(chunk))
+                rows += c.execute(
+                    f"SELECT result_json FROM documents WHERE id IN ({marks})"
+                    " AND result_json IS NOT NULL",
+                    chunk,
+                ).fetchall()
+    for (raw,) in rows:
+        try:
+            names.update((json.loads(raw).get("extra_fields") or {}).keys())
+        except Exception:
+            continue
+    return sorted(names)

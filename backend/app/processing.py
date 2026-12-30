@@ -157,37 +157,49 @@ def ocr_available() -> bool:
     return ocr_engine_name() is not None
 
 
-def _rapidocr_run(engine, img) -> tuple[str, float]:
-    """OCR one PIL image; return (reading-order text, mean box confidence)."""
+def _rapidocr_boxes(engine, img) -> list[dict]:
+    """RapidOCR word/line boxes with positions (for Bangla/English merge)."""
     import numpy as np
 
     result, _elapse = engine(np.array(img.convert("RGB")))
-    if not result:
-        return "", 0.0
-    boxes, confs = [], []
-    for box, text, conf in result:
+    boxes = []
+    for box, text, conf in result or []:
         ys = [p[1] for p in box]
         xs = [p[0] for p in box]
         boxes.append(
             {
                 "x": min(xs),
-                "yc": (min(ys) + max(ys)) / 2,
+                "y": min(ys),
+                "w": max(max(xs) - min(xs), 1),
                 "h": max(max(ys) - min(ys), 1),
+                "yc": (min(ys) + max(ys)) / 2,
                 "text": text,
+                "conf": float(conf),
+                "src": "rapid",
             }
         )
-        confs.append(float(conf))
-    boxes.sort(key=lambda b: (b["yc"], b["x"]))
+    return boxes
+
+
+def _boxes_to_text(boxes: list[dict]) -> str:
+    boxes = sorted(boxes, key=lambda b: (b["yc"], b["x"]))
     lines = []
     for b in boxes:
         if lines and abs(b["yc"] - lines[-1][0]["yc"]) <= 0.5 * max(b["h"], lines[-1][0]["h"]):
             lines[-1].append(b)
         else:
             lines.append([b])
-    text = "\n".join(
+    return "\n".join(
         " ".join(b["text"] for b in sorted(line, key=lambda b: b["x"])) for line in lines
     )
-    return text, (sum(confs) / len(confs) if confs else 0.0)
+
+
+def _rapidocr_run(engine, img) -> tuple[str, float]:
+    """OCR one PIL image; return (reading-order text, mean box confidence)."""
+    boxes = _rapidocr_boxes(engine, img)
+    if not boxes:
+        return "", 0.0
+    return _boxes_to_text(boxes), sum(b["conf"] for b in boxes) / len(boxes)
 
 
 def _tess_env() -> dict:
@@ -198,28 +210,65 @@ def _tess_env() -> dict:
     return env
 
 
-def _tesseract_text(img, lang: str | None = None) -> str:
+def _tesseract_run(img, lang: str, psm: int = 6, tsv: bool = False) -> str:
     cmd = tesseract_cmd()
     if not cmd:
         raise ProcessingError("OCR_UNAVAILABLE: tesseract not found")
-    if lang is None:
-        lang = os.getenv("OCR_LANG", "ben+eng" if bangla_ocr_available() else "eng")
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
         img.save(f.name)
         path = f.name
     try:
-        out = subprocess.run(
-            [cmd, path, "stdout", "--psm", "6", "-l", lang],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            env=_tess_env(),
-        )
+        args = [cmd, path, "stdout", "--psm", str(psm), "-l", lang]
+        if tsv:
+            # -c instead of the "tsv" config file: project tessdata has no
+            # configs/ dir, so the config name would silently do nothing.
+            args += ["-c", "tessedit_create_tsv=1"]
+        out = subprocess.run(args, capture_output=True, text=True, timeout=120, env=_tess_env())
         if out.returncode != 0:
             raise ProcessingError(f"OCR_FAILED: {out.stderr.strip()[:200]}")
         return out.stdout
     finally:
         os.unlink(path)
+
+
+def _tesseract_text(img, lang: str | None = None, psm: int = 6) -> str:
+    if lang is None:
+        lang = os.getenv("OCR_LANG", "ben+eng" if bangla_ocr_available() else "eng")
+    return _tesseract_run(img, lang, psm=psm)
+
+
+def _tesseract_boxes(img, lang: str = "ben+eng", psm: int = 6, scale: float = 1.0) -> list[dict]:
+    """Tesseract word boxes (TSV), coordinates divided by ``scale`` so they
+    align with the original image / RapidOCR boxes."""
+    import csv as _csv
+
+    raw = _tesseract_run(img, lang, psm=psm, tsv=True)
+    boxes = []
+    for row in _csv.DictReader(io.StringIO(raw), delimiter="\t", quoting=_csv.QUOTE_NONE):
+        try:
+            if int(row.get("level") or 0) != 5:
+                continue
+            conf = float(row.get("conf") or -1)
+            text = (row.get("text") or "").strip()
+            if conf < 0 or not text:
+                continue
+            x, y = float(row["left"]) / scale, float(row["top"]) / scale
+            w, h = float(row["width"]) / scale, float(row["height"]) / scale
+        except (TypeError, ValueError, KeyError):
+            continue
+        boxes.append(
+            {
+                "x": x,
+                "y": y,
+                "w": w,
+                "h": h,
+                "yc": y + h / 2,
+                "text": text,
+                "conf": conf / 100.0,
+                "src": "tess",
+            }
+        )
+    return boxes
 
 
 _KEYWORDS = (
@@ -242,6 +291,14 @@ _KEYWORDS = (
     "সরবরাহকারী",
     "ক্রেতা",
     "তারিখ",
+    "পরিমাণ",
+    "খরচ",
+    "ট্রানজেকশন",
+    "সময়",
+    "প্রাপক",
+    "রিচার্জ",
+    "charge",
+    "transaction",
 )
 
 
@@ -256,6 +313,11 @@ def _ocr_score(text: str, conf: float) -> float:
     low = text.lower()
     score = sum(2.0 for k in _KEYWORDS if k in low)
     score += conf * 5.0 + min(len(text) / 500.0, 1.0)
+    # Bangla script credit: a ben+eng pass that actually reads the Bangla
+    # labels must beat an English pass that drops them entirely.
+    score += min(len(re.findall(r"[\u0980-\u09FF]", text)) * 0.25, 25.0)
+    # Garbage penalty: CJK tokens are RapidOCR misreading Bangla glyphs.
+    score -= min(len(re.findall(r"[\u4e00-\u9fff]", text)) * 3.0, 24.0)
     try:
         from .extraction import extract_invoice
 
@@ -385,6 +447,127 @@ def _ocr_acceptable(text: str, score: float) -> bool:
         return False
 
 
+def _has_bangla(text: str) -> bool:
+    return bool(re.search(r"[\u0980-\u09FF]", text))
+
+
+def _merge_boxes(rapid: list[dict], tess: list[dict]) -> str:
+    """Merge RapidOCR (English/numbers) + Tesseract ben+eng by position.
+
+    Not winner-take-all: Bangla stays Bangla in its place, English/numbers
+    stay English in theirs, original reading order preserved. Per line
+    cluster, Bangla tokens come from the ben pass; Latin/digit tokens use
+    the cleaner reading (RapidOCR when confident); overlapping readings
+    are deduped, never duplicated.
+    """
+    clusters: list[list[dict]] = []
+    for b in sorted(rapid + tess, key=lambda b: (b["yc"], b["x"])):
+        if clusters and abs(b["yc"] - clusters[-1][0]["yc"]) <= 0.6 * max(
+            b["h"], clusters[-1][0]["h"]
+        ):
+            clusters[-1].append(b)
+        else:
+            clusters.append([b])
+    lines = []
+    for cluster in clusters:
+        tess_toks = sorted((b for b in cluster if b["src"] == "tess"), key=lambda b: b["x"])
+        rapid_toks = sorted((b for b in cluster if b["src"] == "rapid"), key=lambda b: b["x"])
+
+        def overlaps(a, b):
+            lo, hi = max(a["x"], b["x"]), min(a["x"] + a["w"], b["x"] + b["w"])
+            return hi - lo > 0.3 * min(a["w"], b["w"])
+
+        if any(_has_bangla(b["text"]) for b in tess_toks):
+            chosen = []
+            for tok in tess_toks:
+                text = tok["text"]
+                if not _has_bangla(text):
+                    match = next((r for r in rapid_toks if overlaps(r, tok)), None)
+                    if (
+                        match
+                        and match["conf"] >= 0.75
+                        and " " not in match["text"].strip()  # word, not a whole line
+                        and match["w"] <= 1.8 * tok["w"]
+                        and not re.search(r"[\u4e00-\u9fff]", match["text"])
+                        and re.search(r"[A-Za-z0-9]", match["text"])
+                    ):
+                        text = match["text"]
+                chosen.append({**tok, "text": text})
+            # Rapid tokens with no Tesseract counterpart (e.g. a phone/id
+            # the ben pass missed) join the line in position order.
+            for r in rapid_toks:
+                if (
+                    not any(overlaps(r, t) for t in tess_toks)
+                    and re.search(r"\d", r["text"])
+                    and not re.search(r"[\u4e00-\u9fff]", r["text"])
+                ):
+                    chosen.append(r)
+            toks = sorted(chosen, key=lambda b: b["x"])
+        else:
+            toks = rapid_toks or tess_toks
+            toks = [t for t in toks if not re.fullmatch(r"[\u4e00-\u9fff]+", t["text"])]
+        # Dedupe overlapping identical readings.
+        deduped = []
+        for t in toks:
+            if any(t["text"] == d["text"] and overlaps(t, d) for d in deduped):
+                continue
+            deduped.append(t)
+        line = " ".join(t["text"] for t in deduped).strip()
+        if not line:
+            continue
+        if len(line) <= 1 and all(t["conf"] < 0.8 for t in deduped):
+            continue  # stray glyph from a coloured header/icon
+        # ৳ misreads glued to amounts on Bangla-labelled lines -> ৳.
+        if _has_bangla(line):
+            line = re.sub(r"(?<=\s)[$tTচ](?=\d)", "৳", line)
+            line = re.sub(r"(?<![0-9০-৯])৮(?=[0-9])", "৳", line)
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _union_boxes(box_lists: list[list[dict]]) -> list[dict]:
+    """Union of Tesseract variant boxes: overlapping readings keep the
+    highest-confidence one, so a header only one variant reads survives
+    alongside the cleanest amount another variant reads."""
+    kept: list[dict] = []
+    for boxes in box_lists:
+        for b in boxes:
+            if b["conf"] < 0.3:
+                continue
+            dup = None
+            for k in kept:
+                lo = max(b["x"], k["x"])
+                hi = min(b["x"] + b["w"], k["x"] + k["w"])
+                if hi - lo > 0.5 * min(b["w"], k["w"]) and abs(b["yc"] - k["yc"]) <= 0.6 * max(
+                    b["h"], k["h"]
+                ):
+                    dup = k
+                    break
+            if dup is None:
+                kept.append(b)
+            elif b["conf"] > dup["conf"]:
+                kept[kept.index(dup)] = b
+    return kept
+
+
+def _tesseract_variants(img):
+    """(name, image, psm, scale) ben+eng passes for screenshots/scans.
+
+    Coloured/gradient UI backgrounds (recharge screenshots) need the
+    grayscale+upscale+autocontrast variant with psm 4 to read white
+    header text and label/value rows; plain scans read best at psm 6.
+    """
+    from PIL import Image, ImageOps
+
+    yield "bangla_tesseract", img, 6, 1.0
+    yield "bangla_tesseract_psm4", img, 4, 1.0
+    scale = 2.0 if max(img.size) < 1600 else 1.0
+    big = img.resize((int(img.width * scale), int(img.height * scale)), Image.LANCZOS)
+    gray = ImageOps.autocontrast(ImageOps.grayscale(big))
+    yield "bangla_tesseract_gray_psm4", gray, 4, scale
+    yield "bangla_tesseract_gray_psm6", gray, 6, scale
+
+
 def _ocr_image(data: bytes) -> tuple[str, dict]:
     """Multi-pass OCR; returns (best text, metadata incl. chosen pass)."""
     from PIL import Image
@@ -431,25 +614,52 @@ def _ocr_image(data: bytes) -> tuple[str, dict]:
             break
         if tried >= 2 and best_score < 40 and bangla_ocr_available():
             break  # likely non-English script: go straight to the Bangla pass
-    # Bangla pass: RapidOCR is English/Chinese; when its best result is weak
-    # (e.g. a Bangla invoice) and Tesseract+ben is available, OCR again with
-    # ben+eng and keep whichever text scores higher. OCR_LANG=ben forces it.
+    # Bangla/English merge: RapidOCR is English/Chinese and drops Bangla
+    # labels; Tesseract ben+eng reads Bangla but mangles some Latin/digits.
+    # When the English result is not clearly acceptable (or OCR_LANG=ben),
+    # run ben+eng variants and merge by position — Bangla in its place,
+    # English/numbers in theirs. Clean English invoices keep the fast path.
     force_bn = "ben" in os.getenv("OCR_LANG", "")
     if bangla_ocr_available() and (force_bn or not _ocr_acceptable(best_text, best_score)):
         try:
-            bn_text = _tesseract_text(img, lang="ben+eng")
-            bn_score = _ocr_score(bn_text, 0.85)
-            tried += 1
-            if bn_score > best_score:
-                return bn_text, {
-                    "ocr_engine": "tesseract-ben+eng",
-                    "ocr_pass": "bangla_tesseract",
+            rapid_boxes = _rapidocr_boxes(engine, img)
+            bn_best_text, bn_best_score, bn_best_pass = "", -1e9, None
+            variant_boxes = []
+            for name, variant, psm, scale in _tesseract_variants(img):
+                boxes = _tesseract_boxes(variant, lang="ben+eng", psm=psm, scale=scale)
+                variant_boxes.append(boxes)
+                text = _boxes_to_text(boxes)
+                score = _ocr_score(text, 0.85)
+                tried += 1
+                log.debug("Bangla pass %s score=%.1f chars=%d", name, score, len(text))
+                if score > bn_best_score:
+                    bn_best_text, bn_best_score, bn_best_pass = text, score, name
+            # Merge the union of variants with RapidOCR: the grayscale/psm4
+            # pass reads the coloured header the plain pass misses, and the
+            # plain pass reads amounts cleaner — both survive, in place.
+            merged = _merge_boxes(rapid_boxes, _union_boxes(variant_boxes))
+            merged_score = _ocr_score(merged, 0.9)
+            candidates = [
+                (merged_score, merged, "rapidocr+tesseract-ben+eng-merged", "bangla_english_merge"),
+                (bn_best_score, bn_best_text, "tesseract-ben+eng", bn_best_pass),
+                (best_score, best_text, "rapidocr-onnxruntime", best_pass),
+            ]
+            # Prefer the merged layout when it carries real Bangla and is
+            # within a small margin of the best single-engine score.
+            if _has_bangla(merged) and merged_score >= max(c[0] for c in candidates) - 5:
+                chosen = candidates[0]
+            else:
+                chosen = max(candidates, key=lambda c: c[0])
+            if chosen[1].strip():
+                return chosen[1], {
+                    "ocr_engine": chosen[2],
+                    "ocr_pass": chosen[3],
                     "ocr_passes_tried": tried,
-                    "ocr_score": round(bn_score, 1),
+                    "ocr_score": round(chosen[0], 1),
                     "ocr_confidence": None,
                 }
         except Exception as e:
-            log.warning("Bangla OCR pass failed: %s", e)
+            log.warning("Bangla OCR merge failed: %s", e)
     if best_pass is None:
         if tesseract_cmd() is not None:
             return _tesseract_text(img), {

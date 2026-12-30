@@ -89,7 +89,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
-    allow_methods=["GET", "POST", "PATCH"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
     allow_headers=["*"],
 )
 db.init_db()
@@ -153,6 +153,8 @@ def _stored_path(doc_id: str, filename: str) -> str:
 
 def run_job(doc_id: str, filename: str, data: bytes | None = None) -> None:
     """Background job: process -> extract -> validate -> cross-verify -> store."""
+    if db.get_document(doc_id) is None:
+        return  # deleted (clear-all) while queued — never recreate it
     db.update_document(doc_id, status="processing")
     try:
         if data is None:  # batch uploads stream to disk; read one file at a time
@@ -468,36 +470,75 @@ NUMERIC_FIELDS = {
 
 class Correction(BaseModel):
     field: str = Field(examples=["total"])
-    value: object = Field(examples=[220.00])
+    value: object = Field(default=None, examples=[220.00])
+    # set (default): correct a known field or add/update a custom dynamic
+    # field. remove: delete a dynamic field, or clear a known field to null.
+    action: str = Field(default="set", pattern="^(set|remove)$")
 
 
 @app.patch(
     "/documents/{doc_id}/correct",
     tags=["documents"],
     dependencies=[Depends(require_api_key)],
-    summary="Manually correct a field (re-validates, audit-logged)",
+    summary="Correct/add/remove a field (dynamic schema, re-validates, audit-logged)",
 )
 def correct(doc_id: str, body: Correction):
-    if body.field not in CORRECTABLE:
-        raise _error(400, "FIELD_NOT_CORRECTABLE", f"field must be one of {sorted(CORRECTABLE)}")
+    field = body.field.strip()
+    reserved = {
+        "id",
+        "filename",
+        "status",
+        "result",
+        "result_json",
+        "fields",
+        "extra_fields",
+        "line_items",
+        "errors",
+        "validation_errors",
+        "extracted_text",
+        "manual_review",
+        "error",
+        "meta",
+        "ai_decision",
+    }
+    if not field or len(field) > 80 or field.startswith("_") or field in reserved:
+        raise _error(400, "INVALID_FIELD", "field name must be 1-80 chars, not reserved")
     value = body.value
-    if body.field in NUMERIC_FIELDS and value is not None:
+    if field in NUMERIC_FIELDS and value is not None and body.action == "set":
         try:
             value = round(float(value), 2)
         except (TypeError, ValueError):
-            raise _error(400, "INVALID_VALUE", f"{body.field} must be a number") from None
+            raise _error(400, "INVALID_VALUE", f"{field} must be a number") from None
     d = db.get_document(doc_id)
     if not d or not d.get("result"):
         raise _error(404, "NOT_FOUND", "no result to correct")
     result = d["result"]
-    old = result.get(body.field)
-    result[body.field] = value
-    if "_field_meta" in result and body.field in result["_field_meta"]:
-        result["_field_meta"][body.field] = {
-            "value": value,
-            "confidence": 1.0,
-            "source": "manual_correction",
-        }
+    extra = result.setdefault("extra_fields", {})
+    if field in CORRECTABLE:
+        old = result.get(field)
+        value = None if body.action == "remove" else value
+        result[field] = value
+        if "_field_meta" in result and field in result["_field_meta"]:
+            result["_field_meta"][field] = {
+                "value": value,
+                "confidence": 1.0 if value is not None else 0.0,
+                "source": "manual_correction" if value is not None else None,
+            }
+    else:  # dynamic custom field, kept under its own (possibly Bangla) name
+        old = extra.get(field)
+        if body.action == "remove":
+            extra.pop(field, None)
+            value = None
+        else:
+            if value is None or str(value).strip() == "":
+                raise _error(400, "INVALID_VALUE", "custom field value must not be empty")
+            value = str(value)[:500]
+            extra[field] = value
+    # Dynamic schema view: only fields this document actually has.
+    result["fields"] = {
+        **{k: result[k] for k in CORRECTABLE if result.get(k) is not None},
+        **extra,
+    }
     errors = validate(result, db.invoice_numbers(exclude_id=doc_id))
     # The advisory AI decision described the pre-correction values; mark it
     # stale rather than presenting it as current (reprocess to re-run it).
@@ -518,7 +559,12 @@ def correct(doc_id: str, body: Correction):
         ai_decision_json=stale_ai,
     )
     db.record_event(
-        doc_id, "correction", json.dumps({"field": body.field, "from": old, "to": value})
+        doc_id,
+        "correction",
+        json.dumps(
+            {"field": field, "action": body.action, "from": old, "to": value},
+            ensure_ascii=False,
+        ),
     )
     return db.get_document(doc_id)
 
@@ -545,6 +591,57 @@ def reprocess(doc_id: str, background: BackgroundTasks):
     return {"id": doc_id, "status": "queued"}
 
 
+def _remove_originals(rows: list[dict]) -> int:
+    removed = 0
+    for r in rows:
+        for path in (
+            _stored_path(r["id"], r["filename"]),
+            os.path.join(UPLOAD_DIR, r["id"] + "_" + r["filename"]),
+        ):
+            try:
+                os.unlink(path)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+class DeleteSelected(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=5000)
+
+
+class ClearAll(BaseModel):
+    confirm: bool = False
+
+
+@app.delete(
+    "/documents",
+    tags=["documents"],
+    dependencies=[Depends(require_api_key)],
+    summary="Clear ALL records (documents, history, originals); needs confirm=true",
+)
+def clear_all(body: ClearAll):
+    if not body.confirm:
+        raise _error(400, "CONFIRM_REQUIRED", 'send {"confirm": true} to clear all records')
+    rows = db.delete_all_documents()
+    files = _remove_originals(rows)
+    log.warning("clear-all: deleted %d documents, %d original files", len(rows), files)
+    return {"deleted": len(rows), "files_removed": files}
+
+
+@app.post(
+    "/documents/delete-selected",
+    tags=["documents"],
+    dependencies=[Depends(require_api_key)],
+    summary="Delete only the selected documents (history + originals)",
+)
+def delete_selected(body: DeleteSelected):
+    ids = list(dict.fromkeys(body.ids))
+    rows = db.delete_documents(ids)
+    files = _remove_originals(rows)
+    return {"deleted": len(rows), "files_removed": files, "ids": [r["id"] for r in rows]}
+
+
 EXPORT_FIELDS = [
     "invoice_number",
     "invoice_date",
@@ -569,7 +666,7 @@ EXPORT_FIELDS = [
 ]
 
 
-def _export_row(d: dict) -> dict:
+def _export_row(d: dict, dynamic_names: list[str] | None = None) -> dict:
     r = d.get("result") or {}
     row = {
         "document_id": d["id"],
@@ -580,6 +677,12 @@ def _export_row(d: dict) -> dict:
     }
     for f in EXPORT_FIELDS:
         row[f] = r.get(f)
+    # Dynamic columns: union of fields present across the export, blank
+    # where this document does not have that field.
+    extra = r.get("extra_fields") or {}
+    for name in dynamic_names or []:
+        row[name] = extra.get(name, "")
+    row["fields"] = json.dumps(r.get("fields") or {}, ensure_ascii=False)
     row["line_items"] = json.dumps(r.get("line_items") or [], ensure_ascii=False)
     row["extra_fields"] = json.dumps(r.get("extra_fields") or {}, ensure_ascii=False)
     row["validation_errors"] = ";".join(e["code"] for e in (d.get("errors") or []))
@@ -623,8 +726,9 @@ def export(
 ):
     selected = _parse_export_ids(ids)
     docs = db.documents_by_ids(selected) if selected is not None else db.iter_documents()
+    dynamic_names = db.dynamic_field_names(selected)
     if format == "json":
-        rows = [_export_row(d) for d in docs]
+        rows = [_export_row(d, dynamic_names) for d in docs]
         return {"count": len(rows), "results": rows}
 
     def stream():
@@ -632,7 +736,7 @@ def export(
         writer = None
         yield "\ufeff"  # UTF-8 BOM so Excel renders Bangla correctly
         for d in docs:
-            row = _export_row(d)
+            row = _export_row(d, dynamic_names)
             if writer is None:
                 writer = csv.DictWriter(buf, fieldnames=list(row.keys()))
                 writer.writeheader()
@@ -644,7 +748,8 @@ def export(
             yield (
                 ",".join(
                     _export_row(
-                        {"id": "", "filename": "", "status": "", "manual_review": False}
+                        {"id": "", "filename": "", "status": "", "manual_review": False},
+                        dynamic_names,
                     ).keys()
                 )
                 + "\r\n"

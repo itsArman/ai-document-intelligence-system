@@ -22,7 +22,9 @@ MONEY = (
     rf"|[-+]?{_DIGIT}[\dOIl]*(?:\.\d{{2}})?"
 )
 
-_CUR = r"(?:৳|Tk\.?|BDT|টাকা|\$|USD|€|EUR|£|GBP|₹|INR)?"
+# Currency prefix; also OCR misreads of ৳ glued to the amount ("t160.00"
+# from RapidOCR, "$160.00"/"৮160.00"/"চ0" from Tesseract ben+eng).
+_CUR = r"(?:৳|Tk\.?|BDT|টাকা|\$|USD|€|EUR|£|GBP|₹|INR|[tTচ](?=\d))?"
 _BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
 
 
@@ -70,6 +72,27 @@ _MONTHS = {
         ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1
     )
 }
+_BN_MONTHS = {
+    m: i
+    for i, m in enumerate(
+        [
+            "জানুয়ারি",
+            "ফেব্রুয়ারি",
+            "মার্চ",
+            "এপ্রিল",
+            "মে",
+            "জুন",
+            "জুলাই",
+            "আগস্ট",
+            "সেপ্টেম্বর",
+            "অক্টোবর",
+            "নভেম্বর",
+            "ডিসেম্বর",
+        ],
+        1,
+    )
+}
+_BN_MONTH_ALT = "|".join(_BN_MONTHS)
 
 
 def _normalise_date(raw: str) -> str | None:
@@ -83,6 +106,13 @@ def _normalise_date(raw: str) -> str | None:
         if re.search(r"\d", raw) and not re.search(r"[A-Za-z]{3,}", raw)
         else raw.strip().strip(",")
     )
+    m = re.fullmatch(rf"(\d{{1,2}})\s+({_BN_MONTH_ALT})\s+(\d{{4}})", t)
+    if m:  # Bangla month name: "16 নভেম্বর 2026" -> 2026-11-16
+        d, mo, y = int(m.group(1)), _BN_MONTHS[m.group(2)], int(m.group(3))
+        try:
+            return datetime(y, mo, d).strftime("%Y-%m-%d")
+        except ValueError:
+            return None
     m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", t)
     if m:
         y, mo, d = map(int, m.groups())
@@ -112,7 +142,8 @@ def _normalise_date(raw: str) -> str | None:
 _DATE = (
     r"([\dO]{4}-[\dOsS]{1,2}-[\dOsS]{1,2}|[\dOsS]{1,2}[/.\-][\dOsS]{1,2}[/.\-][\dOsS]{2,4}"
     r"|\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,9}\.?,?\s+\d{4}"
-    r"|[A-Za-z]{3,9}\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4})"
+    r"|[A-Za-z]{3,9}\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}"
+    rf"|\d{{1,2}}\s+(?:{_BN_MONTH_ALT})\s+\d{{4}})"
 )
 
 # [il1]nvoice / \s* between label words: OCR misreads "I" and drops spaces
@@ -124,12 +155,15 @@ PATTERNS = {
         rf"\breceipt\s*(?:no\.?|number|#){_LABEL_END}([A-Za-z0-9][A-Za-z0-9\-/]*)",
         r"\binv\s*[:#]\s*([A-Za-z0-9][A-Za-z0-9\-/]*)",
         rf"(?:ইনভয়েস|চালান|বিল)\s*(?:নম্বর|নং|নাম্বার)?{_LABEL_END}([A-Za-z0-9][A-Za-z0-9\-/]*)",
+        rf"(?:ট্রানজেকশন|লেনদেন)\s*(?:আইডি|নম্বর|নং)?{_LABEL_END}([A-Za-z0-9][A-Za-z0-9\-/]*)",
+        rf"\btransaction\s*(?:id|no\.?|number){_LABEL_END}([A-Za-z0-9][A-Za-z0-9\-/]*)",
     ],
     "invoice_date": [
         rf"[il1]nvoice\s*date{_LABEL_END}{_DATE}",
         rf"\b(?:bill\s*)?date{_LABEL_END}{_DATE}",
         rf"\bdated{_LABEL_END}{_DATE}",
-        rf"(?:ইনভয়েস\s*)?তারিখ{_LABEL_END}{_DATE}",
+        rf"(?:ইনভয়েস\s*)?(?:তারিখ|সময়){_LABEL_END}{_DATE}",
+        rf"(\d{{1,2}}\s+(?:{_BN_MONTH_ALT})\s+\d{{4}})",
     ],
     "supplier_name": [
         rf"\bsupplier(?:\s*name)?{_LABEL_END}(.+?){_NEXT_LABEL}",
@@ -144,12 +178,13 @@ PATTERNS = {
         rf"\bbill(?:ed)?\s*to{_LABEL_END}(.+?){_NEXT_LABEL}",
         rf"\bbuyer(?:\s*name)?{_LABEL_END}(.+?){_NEXT_LABEL}",
         rf"\bclient(?:\s*name)?{_LABEL_END}(.+?){_NEXT_LABEL}",
-        rf"(?:ক্রেতা|গ্রাহক)(?:\s*নাম)?{_LABEL_END}(.+?)(?:\n|$)",
+        rf"(?:ক্রেতা|গ্রাহক|প্রাপক)(?:\s*নাম)?{_LABEL_END}(.+?)(?:\n|$)",
     ],
     "subtotal": [
         rf"\bsub\s*total{_LABEL_END}{_CUR}\s*({MONEY})",
         rf"\bnet\s*amount{_LABEL_END}{_CUR}\s*({MONEY})",
         rf"(?:উপমোট|সাবটোটাল){_LABEL_END}{_CUR}\s*({MONEY})",
+        rf"(?<!মোট )(?<!সর্ব)পরিমাণ{_LABEL_END}{_CUR}\s*({MONEY})",
     ],
     "tax": [
         rf"\btax(?:\s*\(\d+(?:\.\d+)?%\))?{_LABEL_END}{_CUR}\s*({MONEY})",
@@ -185,6 +220,7 @@ PATTERNS = {
     "shipping_charge": [
         rf"\b(?:shipping|delivery)(?:\s*charge)?{_LABEL_END}{_CUR}\s*({MONEY})",
         rf"(?:ডেলিভারি|পরিবহন)\s*(?:চার্জ|খরচ)?{_LABEL_END}{_CUR}\s*({MONEY})",
+        rf"(?:খরচ|চার্জ|সার্ভিস\s*চার্জ){_LABEL_END}{_CUR}\s*({MONEY})",
     ],
     "amount_paid": [
         rf"\b(?:amount\s*)?paid{_LABEL_END}{_CUR}\s*({MONEY})",
@@ -203,8 +239,8 @@ PATTERNS = {
         rf"(?:ক্রেতার|গ্রাহকের)\s*ঠিকানা{_LABEL_END}(.+?)(?:\n|$)",
     ],
     "supplier_phone": [
-        rf"\b(?:phone|mobile|tel(?:ephone)?){_LABEL_END}([+\d][\d\s\-]{(6,)}\d)",
-        rf"(?:ফোন|মোবাইল){_LABEL_END}([+\d][\d\s\-]{(6,)}\d)",
+        rf"\b(?:phone|mobile|tel(?:ephone)?){_LABEL_END}([+\d][\d\s\-]{{6,}}\d)",
+        rf"(?:ফোন|মোবাইল(?!\s*নম্বর)){_LABEL_END}([+\d][\d\s\-]{{6,}}\d)",
     ],
     "supplier_email": [
         rf"\b(?:e-?mail){_LABEL_END}([\w.+-]+@[\w-]+\.[\w.]+)",
@@ -370,31 +406,69 @@ _KNOWN_LABEL_WORDS = (
     "ঠিকানা",
     "ফোন",
     "মোবাইল",
+    "পরিমাণ",
+    "খরচ",
+    "চার্জ",
+    "সময়",
+    "ট্রানজেকশন",
+    "লেনদেন",
+    "প্রাপক",
+    "সার্ভিস চার্জ",
 )
 
 
-def extract_extra_fields(text: str, limit: int = 30) -> dict:
-    """Other ``label: value`` pairs not covered by structured fields.
+_BD_PHONE = r"(?:\+?880|0)1[3-9]\d{2}[- ]?\d{6}"
 
-    Bounded and sanitised so invoice-specific details (bank, branch,
-    warranty, reference...) are saved instead of lost. Never invented:
-    only literal label:value lines from the document.
+
+def extract_extra_fields(text: str, limit: int = 40) -> dict:
+    """Dynamic fields: every other label/value pair in the document.
+
+    A document keeps however many fields it actually has — known
+    invoice/receipt labels are normalised into structured fields, unknown
+    labels (Bangla preserved, e.g. ব্যাংক, মোবাইল নম্বর) become their own
+    fields. Handles ``label: value`` and screenshot-style ``label value``
+    (value starting with a digit/currency/id). Bounded, never invented:
+    only literal pairs from the document text.
     """
     out = {}
+
+    def add(label, value):
+        label = re.sub(r"\s+", " ", label).strip(" :#|-")
+        value = value.strip(" :#|")
+        low = label.lower()
+        if not label or not value or label in out or len(out) >= limit:
+            return
+        if low != "মোবাইল নম্বর" and any(
+            low == k or low.startswith(k + " ") for k in _KNOWN_LABEL_WORDS
+        ):
+            return
+        out[label] = value
+
     for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
         m = re.match(
-            r"^\s*([A-Za-z\u0980-\u09FF][A-Za-z0-9 /&()\-\u0980-\u09FF]{1,40}?)\s*[:#]\s*(\S.{0,120})$",
+            r"^([A-Za-z\u0980-\u09FF][A-Za-z0-9 /&()\-\u0980-\u09FF]{1,40}?)\s*[:#]\s*(\S.{0,120})$",
             line,
         )
-        if not m:
+        if m:
+            add(m.group(1), m.group(2))
             continue
-        label = re.sub(r"\s+", " ", m.group(1)).strip()
-        low = label.lower()
-        if any(low == k or low.startswith(k + " ") for k in _KNOWN_LABEL_WORDS):
+        # Screenshot rows without a colon: "মোবাইল নম্বর 01335-169622",
+        # "Branch Code 1234" — label words, then a value that starts with
+        # a digit / currency / + / id-like token.
+        m = re.match(
+            r"^([A-Za-z\u0980-\u09FF][A-Za-z\u0980-\u09FF /&()\-]{1,40}?)\s{1,}"
+            r"([+\d৳$€£₹][\w\-+.,/ ]{0,60})$",
+            line,
+        )
+        if m and len(m.group(1).split()) <= 4:
+            add(m.group(1), m.group(2))
             continue
-        if label in out or len(out) >= limit:
-            continue
-        out[label] = m.group(2).strip()
+        # A bare BD mobile number line (recipient block in screenshots).
+        if re.fullmatch(_BD_PHONE, line):
+            add("মোবাইল নম্বর", line)
     return out
 
 
@@ -423,6 +497,9 @@ def extract_invoice(text: str) -> dict:
     Returns flat field values plus ``line_items`` and ``_field_meta``
     (per-field value/confidence/source). Missing fields are None.
     """
+    # ৳ misread as Bangla ৮ glued to Latin digits ("৮160.00") — restore the
+    # currency sign before digit normalisation would turn it into 8160.
+    text = re.sub(r"(?<![0-9০-৯])৮(?=[0-9])", "৳", text)
     text = normalise_bangla_digits(text)
     fields = {}
     for name, pats in PATTERNS.items():
@@ -455,7 +532,24 @@ def extract_invoice(text: str) -> dict:
                 conf = 0.95 if i == 0 or (name == "total" and i == 1) else 0.85
                 break
         fields[name] = _field(value, conf, "regex")
-    # Currency from symbol if no explicit code was found (e.g. "Total: ৳1,200")
+    # Recipient block in screenshots: a name line directly above a BD
+    # mobile number line ("Mahidul\n01335-169622") is the customer.
+    if fields["customer_name"]["value"] is None:
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        for i in range(len(lines) - 1):
+            if re.fullmatch(_BD_PHONE, lines[i + 1]) and re.fullmatch(
+                r"[A-Z][a-z]+(?: [A-Z][a-z]+){0,2}|[\u0980-\u09FF ]{2,40}", lines[i]
+            ):
+                fields["customer_name"] = _field(lines[i], 0.75, "recipient_block")
+                break
+    # Currency from symbol if no explicit code was found (e.g. "Total: ৳1,200").
+    # Bangla money labels + a $- or t-prefixed amount means ৳ was misread.
+    if (
+        fields["currency"]["value"] is None
+        and re.search(r"(সর্বমোট|পরিমাণ|মোট|খরচ)", text)
+        and re.search(r"[$tT]\s?\d", text)
+    ):
+        fields["currency"] = _field("BDT", 0.75, "currency_symbol_misread")
     if fields["currency"]["value"] is None:
         for symbol, code in _SYMBOL_CURRENCY.items():
             if symbol in text:
@@ -511,6 +605,12 @@ def extract_invoice(text: str) -> dict:
         }
     result = {k: v["value"] for k, v in fields.items()}
     result["extra_fields"] = extract_extra_fields(text)
+    # Dynamic schema: only fields this document actually has — present
+    # structured fields plus its own extra label/value fields.
+    result["fields"] = {
+        **{k: v for k, v in result.items() if v is not None and k != "extra_fields"},
+        **result["extra_fields"],
+    }
     result["line_items"] = items
     result["_field_meta"] = fields
     result["_llm"] = llm_info
