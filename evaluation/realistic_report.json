@@ -1,0 +1,219 @@
+{
+  "dataset": "synthetic realistic-style mobile-photo simulations (invented values)",
+  "cases": [
+    {
+      "case": "photo_perspective",
+      "fields": {
+        "invoice_number": {
+          "expected": "INV-2026-101",
+          "got": "INV-2026-101",
+          "ok": true
+        },
+        "invoice_date": {
+          "expected": "2026-12-05",
+          "got": "2026-12-05",
+          "ok": true
+        },
+        "supplier_name": {
+          "expected": "Dhaka Traders Ltd",
+          "got": "Dhaka Traders Ltd",
+          "ok": true
+        },
+        "customer_name": {
+          "expected": "Care Home Services",
+          "got": "Care Home Services",
+          "ok": true
+        },
+        "subtotal": {
+          "expected": 200.0,
+          "got": 200.0,
+          "ok": true
+        },
+        "tax": {
+          "expected": 20.0,
+          "got": 20.0,
+          "ok": true
+        },
+        "total": {
+          "expected": 220.0,
+          "got": 220.0,
+          "ok": true
+        }
+      },
+      "correct": 7,
+      "of": 7
+    },
+    {
+      "case": "photo_shadow",
+      "fields": {
+        "invoice_number": {
+          "expected": "INV-2026-102",
+          "got": "INV-2026-102",
+          "ok": true
+        },
+        "invoice_date": {
+          "expected": "2026-12-06",
+          "got": "2026-12-06",
+          "ok": true
+        },
+        "supplier_name": {
+          "expected": "City Motors",
+          "got": "City Motors",
+          "ok": true
+        },
+        "customer_name": {
+          "expected": "Rahim Uddin",
+          "got": "Rahim Uddin",
+          "ok": true
+        },
+        "subtotal": {
+          "expected": 5000.0,
+          "got": 5000.0,
+          "ok": true
+        },
+        "tax": {
+          "expected": 750.0,
+          "got": 750.0,
+          "ok": true
+        },
+        "total": {
+          "expected": 5750.0,
+          "got": 5750.0,
+          "ok": true
+        }
+      },
+      "correct": 7,
+      "of": 7
+    },
+    {
+      "case": "photo_glare",
+      "fields": {
+        "invoice_number": {
+          "expected": "INV-2026-103",
+          "got": "INV-2026-103",
+          "ok": true
+        },
+        "invoice_date": {
+          "expected": "2026-12-07",
+          "got": "2026-12-07",
+          "ok": true
+        },
+        "supplier_name": {
+          "expected": "Agro Foods Ltd",
+          "got": "Agro Foods Ltd",
+          "ok": true
+        },
+        "customer_name": {
+          "expected": "Hotel Green",
+          "got": "Hotel Green",
+          "ok": true
+        },
+        "subtotal": {
+          "expected": 9000.0,
+          "got": 9000.0,
+          "ok": true
+        },
+        "tax": {
+          "expected": 450.0,
+          "got": 450.0,
+          "ok": true
+        },
+        "total": {
+          "expected": 9450.0,
+          "got": 9450.0,
+          "ok": true
+        }
+      },
+      "correct": 7,
+      "of": 7
+    },
+    {
+      "case": "photo_crumple",
+      "fields": {
+        "invoice_number": {
+          "expected": "INV-2026-104",
+          "got": "INV-2026-104",
+          "ok": true
+        },
+        "invoice_date": {
+          "expected": "2026-12-08",
+          "got": "2026-12-08",
+          "ok": true
+        },
+        "supplier_name": {
+          "expected": "Tech Supply BD",
+          "got": "Tech Supply BD",
+          "ok": true
+        },
+        "customer_name": {
+          "expected": "Office Point",
+          "got": "Office Point",
+          "ok": true
+        },
+        "subtotal": {
+          "expected": 12500.0,
+          "got": 12500.0,
+          "ok": true
+        },
+        "tax": {
+          "expected": 1875.0,
+          "got": 1875.0,
+          "ok": true
+        },
+        "total": {
+          "expected": 14375.0,
+          "got": 14375.0,
+          "ok": true
+        }
+      },
+      "correct": 7,
+      "of": 7
+    },
+    {
+      "case": "photo_lowlight",
+      "fields": {
+        "invoice_number": {
+          "expected": "INV-2026-105",
+          "got": "INV-2026-105",
+          "ok": true
+        },
+        "invoice_date": {
+          "expected": "2026-12-09",
+          "got": "2026-12-09",
+          "ok": true
+        },
+        "supplier_name": {
+          "expected": "Paper House",
+          "got": "Paper House",
+          "ok": true
+        },
+        "customer_name": {
+          "expected": "School Corner",
+          "got": "School Corner",
+          "ok": true
+        },
+        "subtotal": {
+          "expected": 3400.0,
+          "got": 3400.0,
+          "ok": true
+        },
+        "tax": {
+          "expected": 170.0,
+          "got": 170.0,
+          "ok": true
+        },
+        "total": {
+          "expected": 3570.0,
+          "got": 3570.0,
+          "ok": true
+        }
+      },
+      "correct": 7,
+      "of": 7
+    }
+  ],
+  "field_accuracy": 1.0,
+  "correct": 35,
+  "total_fields": 35,
+  "note": "Generated images not committed; rerun this script to reproduce."
+}
