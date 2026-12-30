@@ -60,15 +60,52 @@ def _get_rapidocr():
 
 
 def tesseract_cmd() -> str | None:
-    """Locate Tesseract: TESSERACT_CMD env, PATH, or the Windows default."""
+    """Locate Tesseract: TESSERACT_CMD env, PATH, or Windows install dirs.
+
+    The winget UB-Mannheim package installs to Program Files and does NOT
+    add itself to PATH, so the known locations must be checked explicitly.
+    """
     env = os.getenv("TESSERACT_CMD")
     if env and os.path.exists(env):
         return env
     found = shutil.which("tesseract")
     if found:
         return found
-    win = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-    return win if os.path.exists(win) else None
+    guesses = [
+        r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+        r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+    ]
+    local = os.getenv("LOCALAPPDATA")
+    if local:
+        guesses.append(os.path.join(local, "Programs", "Tesseract-OCR", "tesseract.exe"))
+    for guess in guesses:
+        if os.path.exists(guess):
+            return guess
+    return None
+
+
+def project_tessdata_dir() -> str:
+    """Project-local tessdata (repo root /tessdata) filled by run.py.
+
+    The winget Tesseract ships only eng+osd, and writing ben.traineddata
+    into Program Files needs admin — so the launcher downloads ben+eng
+    here instead (no admin) and the backend points Tesseract at it.
+    """
+    return os.path.join(os.path.dirname(__file__), "..", "..", "tessdata")
+
+
+def tessdata_dir() -> str | None:
+    """Tessdata dir to force via TESSDATA_PREFIX, or None for system data.
+
+    A forced prefix hides the system tessdata entirely, so it is only
+    used when it contains BOTH ben and eng (the ben+eng pass needs both).
+    """
+    for cand in (os.getenv("TESSDATA_PREFIX"), project_tessdata_dir()):
+        if cand and all(
+            os.path.exists(os.path.join(cand, f"{lang}.traineddata")) for lang in ("ben", "eng")
+        ):
+            return os.path.abspath(cand)
+    return None
 
 
 _tess_langs_cache: set | None = None
@@ -95,6 +132,15 @@ def tesseract_langs() -> set:
 def bangla_ocr_available() -> bool:
     """True when Tesseract with the ben (Bangla) traineddata is usable."""
     return "ben" in tesseract_langs()
+
+
+def bangla_ocr_status() -> dict:
+    """Bangla OCR readiness with a machine-readable reason for the UI."""
+    if tesseract_cmd() is None:
+        return {"available": False, "reason": "tesseract_not_installed"}
+    if "ben" not in tesseract_langs():
+        return {"available": False, "reason": "ben_data_missing"}
+    return {"available": True, "reason": "ready", "tessdata_dir": tessdata_dir()}
 
 
 def ocr_engine_name() -> str | None:
@@ -146,6 +192,9 @@ def _rapidocr_run(engine, img) -> tuple[str, float]:
 
 def _tess_env() -> dict:
     env = dict(os.environ)
+    prefix = tessdata_dir()
+    if prefix:
+        env["TESSDATA_PREFIX"] = prefix
     return env
 
 

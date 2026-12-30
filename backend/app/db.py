@@ -114,6 +114,20 @@ def get_document(doc_id: str) -> dict | None:
     return _row(r) if r else None
 
 
+def documents_by_ids(ids: list[str]) -> list[dict]:
+    """Documents for the given ids, in the requested order; unknown ids skipped."""
+    if not ids:
+        return []
+    found = {}
+    with conn() as c:
+        for i in range(0, len(ids), 500):  # stay under SQLite variable limits
+            chunk = ids[i : i + 500]
+            marks = ",".join("?" * len(chunk))
+            for r in c.execute(f"SELECT * FROM documents WHERE id IN ({marks})", chunk):
+                found[r["id"]] = _row(r)
+    return [found[i] for i in ids if i in found]
+
+
 def list_documents(
     limit: int = 200, offset: int = 0, status: str | None = None, manual_review: bool | None = None
 ) -> list[dict]:

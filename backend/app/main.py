@@ -49,6 +49,7 @@ from .processing import (
     SUPPORTED,
     ProcessingError,
     bangla_ocr_available,
+    bangla_ocr_status,
     ocr_available,
     ocr_engine_name,
     process_document,
@@ -231,6 +232,7 @@ def health():
         "llm_fallback_enabled": llm_local.enabled(),
         "llm_model": llm_local.model_name() if llm_local.enabled() else None,
         "bangla_ocr_available": bangla_ocr_available(),
+        "bangla_ocr": bangla_ocr_status(),
         "worker_concurrency": WORKER_CONCURRENCY,
         "max_files_per_upload": MAX_FILES,
     }
@@ -590,22 +592,46 @@ def _export_row(d: dict) -> dict:
     return row
 
 
+MAX_EXPORT_IDS = 5000
+
+
+def _parse_export_ids(ids: str | None) -> list[str] | None:
+    """Selected-export ids: comma-separated, deduped, order preserved.
+
+    None means export-all. Unknown ids are ignored (count reflects what
+    was found); an empty or over-cap selection is a clear 400.
+    """
+    if ids is None:
+        return None
+    parsed = list(dict.fromkeys(i.strip() for i in ids.split(",") if i.strip()))
+    if not parsed:
+        raise _error(400, "NO_IDS", "ids must list at least one document id")
+    if len(parsed) > MAX_EXPORT_IDS:
+        raise _error(400, "TOO_MANY_IDS", f"at most {MAX_EXPORT_IDS} ids per export")
+    return parsed
+
+
 @app.get(
     "/export",
     tags=["documents"],
     dependencies=[Depends(require_api_key)],
-    summary="Export ALL documents (every status) as JSON or CSV, streamed",
+    summary="Export documents as JSON or CSV, streamed: all, or only ?ids=id1,id2",
 )
-def export(format: str = Query("json", pattern="^(json|csv)$")):
+def export(
+    format: str = Query("json", pattern="^(json|csv)$"),
+    ids: str | None = Query(None, description="Comma-separated document ids; omit for all"),
+):
+    selected = _parse_export_ids(ids)
+    docs = db.documents_by_ids(selected) if selected is not None else db.iter_documents()
     if format == "json":
-        rows = [_export_row(d) for d in db.iter_documents()]
+        rows = [_export_row(d) for d in docs]
         return {"count": len(rows), "results": rows}
 
     def stream():
         buf = io.StringIO()
         writer = None
         yield "\ufeff"  # UTF-8 BOM so Excel renders Bangla correctly
-        for d in db.iter_documents():
+        for d in docs:
             row = _export_row(d)
             if writer is None:
                 writer = csv.DictWriter(buf, fieldnames=list(row.keys()))
@@ -627,7 +653,10 @@ def export(format: str = Query("json", pattern="^(json|csv)$")):
     return StreamingResponse(
         stream(),
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": "attachment; filename=invoice-results.csv"},
+        headers={
+            "Content-Disposition": "attachment; filename="
+            + ("invoice-results-selected.csv" if selected is not None else "invoice-results.csv")
+        },
     )
 
 
