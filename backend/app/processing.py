@@ -740,10 +740,16 @@ def process_spreadsheet(data: bytes, ext: str) -> tuple[str, dict]:
             )
     except Exception as e:
         raise ProcessingError(f"CORRUPTED_SPREADSHEET: {e}") from e
+    if len(sheets) > _env_int("MAX_SHEETS", 50):
+        raise QuarantineError("QUARANTINED_SPREADSHEET_TOO_LARGE: too many sheets")
     lines, rows = [], 0
     for name, df in sheets.items():
-        lines.append(f"[Sheet: {name}]")
+        if df.shape[1] > _env_int("MAX_SHEET_COLUMNS", 256):
+            raise QuarantineError("QUARANTINED_SPREADSHEET_TOO_LARGE: too many columns")
         rows += len(df)
+        if rows > _env_int("MAX_SHEET_ROWS", 200000):
+            raise QuarantineError("QUARANTINED_SPREADSHEET_TOO_LARGE: too many rows")
+        lines.append(f"[Sheet: {name}]")
         for _, row in df.iterrows():
             cells = [str(c).strip() for c in row.tolist()]
             if not any(cells):
@@ -762,6 +768,138 @@ def process_spreadsheet(data: bytes, ext: str) -> tuple[str, dict]:
     return "\n".join(lines), {"sheets": list(sheets.keys()), "rows": rows, "method": "spreadsheet"}
 
 
+class QuarantineError(ProcessingError):
+    """Suspicious file: quarantined, never processed (see SECURITY.md)."""
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _guard_xlsx(data: bytes) -> None:
+    """ZIP-level guard for .xlsx (it is a zip): zip-bomb ratios, entry
+    count/size caps, traversal entry names, macros (vbaProject), external
+    links, embedded OLE/ActiveX objects."""
+    import zipfile
+
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+        infos = zf.infolist()
+    except Exception as e:
+        raise ProcessingError(f"CORRUPTED_SPREADSHEET: not a valid xlsx zip ({e})") from e
+    max_entries = _env_int("MAX_XLSX_ENTRIES", 1000)
+    max_uncompressed = _env_int("MAX_XLSX_UNCOMPRESSED_MB", 200) * 1024 * 1024
+    max_ratio = _env_int("MAX_DECOMPRESSION_RATIO", 100)
+    if len(infos) > max_entries:
+        raise QuarantineError(f"QUARANTINED_ZIP_BOMB: {len(infos)} zip entries")
+    total_uncompressed = sum(i.file_size for i in infos)
+    total_compressed = sum(i.compress_size for i in infos) or 1
+    if total_uncompressed > max_uncompressed:
+        raise QuarantineError("QUARANTINED_ZIP_BOMB: uncompressed size over cap")
+    if total_uncompressed / total_compressed > max_ratio and total_uncompressed > 10 * 1024 * 1024:
+        raise QuarantineError("QUARANTINED_ZIP_BOMB: decompression ratio over cap")
+    for info in infos:
+        name = info.filename.replace("\\", "/")
+        if name.startswith("/") or ".." in name.split("/"):
+            raise QuarantineError("QUARANTINED_PATH_TRAVERSAL: zip entry escapes archive")
+        low = name.lower()
+        if "vbaproject" in low or low.endswith((".bin", ".vba")) and "vba" in low:
+            raise QuarantineError("QUARANTINED_MACRO: spreadsheet contains VBA macros")
+        if "externallinks/" in low:
+            raise QuarantineError("QUARANTINED_EXTERNAL_LINK: spreadsheet links outside itself")
+        if "embeddings/" in low or "activex/" in low or "oleobject" in low:
+            raise QuarantineError("QUARANTINED_EMBEDDED_OBJECT: embedded OLE/ActiveX object")
+        if info.file_size > 1024 * 1024 and info.compress_size:
+            if info.file_size / info.compress_size > max_ratio:
+                raise QuarantineError("QUARANTINED_ZIP_BOMB: entry decompression ratio")
+
+
+def _guard_xls(data: bytes) -> None:
+    """Legacy .xls (OLE): quarantine VBA macro storage markers."""
+    for marker in (b"_VBA_PROJECT", "VBA".encode("utf-16-le"), "Macros".encode("utf-16-le")):
+        if marker in data:
+            raise QuarantineError("QUARANTINED_MACRO: legacy spreadsheet contains macros")
+
+
+def _guard_csv(data: bytes) -> None:
+    if b"\x00" in data:
+        raise QuarantineError("QUARANTINED_BINARY_CSV: NUL bytes in claimed CSV")
+    head = data[:4096].lstrip()
+    if head[:1] == b"<" and b"<script" in data[:65536].lower():
+        raise QuarantineError("QUARANTINED_SCRIPT_CSV: script markup in claimed CSV")
+
+
+def _guard_pdf(data: bytes) -> None:
+    """PDF guard: page/object caps, JavaScript, launch actions, embedded
+    files. Digital text extraction never executes PDF code, but a file
+    carrying active content is quarantined rather than trusted."""
+    import pymupdf
+
+    try:
+        doc = pymupdf.open(stream=data, filetype="pdf")
+    except Exception as e:
+        raise ProcessingError(f"CORRUPTED_PDF: {e}") from e
+    if doc.page_count > _env_int("MAX_PDF_PAGES", 5000):
+        raise QuarantineError(f"QUARANTINED_PDF_TOO_LARGE: {doc.page_count} pages")
+    try:
+        if doc.xref_length() > _env_int("MAX_PDF_OBJECTS", 200000):
+            raise QuarantineError("QUARANTINED_PDF_TOO_LARGE: too many PDF objects")
+    except AttributeError:
+        pass
+    if doc.embfile_count() > 0:
+        raise QuarantineError("QUARANTINED_EMBEDDED_FILE: PDF carries embedded files")
+    raw = data
+    for marker in (b"/JavaScript", b"/JS ", b"/Launch", b"/OpenAction", b"/AA "):
+        if marker in raw:
+            # /OpenAction alone can be a benign view setting; only treat
+            # script/launch markers as quarantine-worthy on their own.
+            if marker in (b"/JavaScript", b"/Launch"):
+                raise QuarantineError("QUARANTINED_ACTIVE_PDF: JavaScript/launch action")
+    if b"/JavaScript" in raw or b"/Launch" in raw:
+        raise QuarantineError("QUARANTINED_ACTIVE_PDF: JavaScript/launch action")
+
+
+def _guard_image(data: bytes) -> None:
+    """Image decompression-bomb guard: dimensions checked from the header
+    BEFORE pixels are decoded."""
+    from PIL import Image
+
+    Image.MAX_IMAGE_PIXELS = _env_int("MAX_IMAGE_PIXELS", 100_000_000)
+    try:
+        img = Image.open(io.BytesIO(data))
+        width, height = img.size
+        frames = getattr(img, "n_frames", 1)
+    except Image.DecompressionBombError as e:
+        raise QuarantineError(f"QUARANTINED_IMAGE_BOMB: {e}") from e
+    except Exception as e:
+        raise ProcessingError(f"CORRUPTED_IMAGE: {e}") from e
+    if width * height > Image.MAX_IMAGE_PIXELS or max(width, height) > 20000:
+        raise QuarantineError(f"QUARANTINED_IMAGE_BOMB: {width}x{height} over pixel cap")
+    if frames > _env_int("MAX_IMAGE_FRAMES", 100):
+        raise QuarantineError(f"QUARANTINED_IMAGE_BOMB: {frames} frames")
+
+
+def security_scan(filename: str, data: bytes) -> None:
+    """Upload guard: run before any parsing/OCR. Raises QuarantineError
+    for suspicious files (status=quarantined, never processed) and
+    ProcessingError for corrupt/mismatched files."""
+    ext = os.path.splitext(filename)[1].lower()
+    _sniff(ext, data)
+    if ext == ".xlsx":
+        _guard_xlsx(data)
+    elif ext == ".xls":
+        _guard_xls(data)
+    elif ext == ".csv":
+        _guard_csv(data)
+    elif ext == ".pdf":
+        _guard_pdf(data)
+    elif ext in (".jpg", ".jpeg", ".png", ".tiff", ".tif"):
+        _guard_image(data)
+
+
 def process_document(filename: str, data: bytes) -> tuple[str, dict]:
     """Dispatch by extension (after magic-byte sniffing) to the right pipeline."""
     ext = os.path.splitext(filename)[1].lower()
@@ -769,7 +907,7 @@ def process_document(filename: str, data: bytes) -> tuple[str, dict]:
         raise ProcessingError(f"UNSUPPORTED_TYPE: {ext or filename}")
     if not data:
         raise ProcessingError("EMPTY_FILE")
-    _sniff(ext, data)
+    security_scan(filename, data)
     if ext == ".pdf":
         return process_pdf(data)
     if ext in (".xlsx", ".xls", ".csv"):

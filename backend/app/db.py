@@ -32,6 +32,10 @@ CREATE INDEX IF NOT EXISTS idx_documents_status ON documents(status);
 CREATE INDEX IF NOT EXISTS idx_documents_created ON documents(created_at);
 CREATE INDEX IF NOT EXISTS idx_documents_manual_review ON documents(manual_review);
 CREATE INDEX IF NOT EXISTS idx_history_document ON processing_history(document_id);
+CREATE TABLE IF NOT EXISTS audit_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL, ip TEXT,
+  detail TEXT, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
 """
 
 
@@ -66,6 +70,9 @@ def init_db() -> None:
                     c.execute("UPDATE documents SET invoice_number=? WHERE id=?", (number, row[0]))
         if "ai_decision_json" not in cols:  # migration: Articul8 advisory layer
             c.execute("ALTER TABLE documents ADD COLUMN ai_decision_json TEXT")
+        if "content_hash" not in cols:  # migration: duplicate-content guard
+            c.execute("ALTER TABLE documents ADD COLUMN content_hash TEXT")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(content_hash)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_documents_invoice ON documents(invoice_number)")
 
 
@@ -95,6 +102,22 @@ def update_document(doc_id: str, **kw) -> None:
             kw["invoice_number"] = json.loads(kw["result_json"]).get("invoice_number")
         except Exception:
             pass
+    allowed = {
+        "filename",
+        "file_type",
+        "size_bytes",
+        "status",
+        "invoice_number",
+        "extracted_text",
+        "result_json",
+        "validation_errors",
+        "manual_review",
+        "error",
+        "processing_meta",
+        "ai_decision_json",
+        "content_hash",
+    }
+    kw = {k: v for k, v in kw.items() if k in allowed}
     kw["updated_at"] = _now()
     cols = ", ".join(f"{k}=?" for k in kw)
     with _lock, conn() as c:
@@ -327,3 +350,31 @@ def dynamic_field_names(ids: list[str] | None = None) -> list[str]:
         except Exception:
             continue
     return sorted(names)
+
+
+def record_audit(event: str, ip: str | None = None, detail: str | None = None) -> None:
+    """Security audit trail (auth failures, destructive actions, exports).
+    Callers must pass counts/codes only — never keys or document content."""
+    with _lock, conn() as c:
+        c.execute(
+            "INSERT INTO audit_log(event,ip,detail,created_at) VALUES(?,?,?,?)",
+            (event, ip, (detail or "")[:500], _now()),
+        )
+
+
+def audit_events(limit: int = 100) -> list[dict]:
+    with conn() as c:
+        rows = c.execute(
+            "SELECT event, ip, detail, created_at FROM audit_log ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def documents_by_hash(content_hash: str, exclude_id: str | None = None) -> list[dict]:
+    with conn() as c:
+        rows = c.execute(
+            "SELECT id, filename, status FROM documents WHERE content_hash=? AND id!=?",
+            (content_hash, exclude_id or ""),
+        ).fetchall()
+    return [dict(r) for r in rows]
