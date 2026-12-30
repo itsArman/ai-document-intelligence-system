@@ -68,10 +68,17 @@ def available() -> bool:
 
 
 def status() -> dict:
+    avail = available()
     return {
-        "embeddings_available": available(),
-        "embedding_model": model_name() if available() else None,
-        "semantic_backend": "embeddings" if available() else "tfidf_fallback",
+        "embeddings_available": avail,
+        "embedding_model": model_name() if avail else None,
+        "embedding_model_loaded": _model is not None or _fake is not None,
+        "embedding_note": (
+            "model downloads lazily on first semantic search"
+            if avail and _model is None and _fake is None
+            else None
+        ),
+        "semantic_backend": "embeddings" if avail else "tfidf_fallback",
     }
 
 

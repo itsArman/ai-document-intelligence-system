@@ -811,16 +811,23 @@ def _sniff(ext: str, data: bytes) -> None:
 
 
 def process_pdf(data: bytes, progress_cb=None, cached_pages=None, page_cb=None) -> tuple[str, dict]:
-    """Digital text page-by-page; scanned pages OCR in parallel.
+    """Digital text page-by-page; scanned pages OCR in parallel, streamed.
 
     Page OCR concurrency is bounded by PERFORMANCE_MODE (OCR_CONCURRENCY:
-    light 1 / balanced 2 / max 4). ``progress_cb`` receives
-    pages_done/pages_total/failed_pages as pages finish. ``cached_pages``
-    ({page_no: text}) resumes a previous run: cached pages are reused and
-    only missing/failed pages are OCR'd again; ``page_cb(page_no, text)``
-    persists each finished page so a crash/restart can resume.
+    light 1 / balanced 2 / max 4). Pages are rendered one at a time and
+    handed to the OCR pool with a bounded number in flight
+    (2 x OCR_CONCURRENCY rendered PNGs at most), so a 1000-page scanned
+    PDF never holds every rendered page in RAM at once — the previous
+    render-all-first version peaked >2.5 GB RSS and was OOM-killed at
+    page 30/1000 on a shared 6 GB host (see
+    evaluation/scanned_pdf_report.json). Rendering overlaps OCR.
+    ``progress_cb`` receives pages_done/pages_total/failed_pages as each
+    page finishes. ``cached_pages`` ({page_no: text}) resumes a previous
+    run: cached pages are reused and only missing/failed pages are OCR'd
+    again; ``page_cb(page_no, text)`` persists each finished page so a
+    crash/restart can resume.
     """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
     import pymupdf
 
@@ -833,37 +840,38 @@ def process_pdf(data: bytes, progress_cb=None, cached_pages=None, page_cb=None) 
     total_pages = doc.page_count
     cached_pages = cached_pages or {}
     pages_text: list[str] = [""] * total_pages
-    ocr_jobs: dict[int, bytes] = {}
-    for i, page in enumerate(doc):  # render sequentially; never all at once in RAM beyond queue
-        if i + 1 in cached_pages:
-            pages_text[i] = cached_pages[i + 1]
-            continue
-        text = page.get_text().strip()
-        if len(text) < 20:
-            ocr_jobs[i] = page.get_pixmap(dpi=220).tobytes("png")
-            pages_text[i] = text
-        else:
-            pages_text[i] = text
-            if page_cb:
-                page_cb(i + 1, text)
     failed_pages: list[int] = []
     ocr_passes: list = []
-    done = total_pages - len(ocr_jobs)
-    if progress_cb:
-        progress_cb(
-            {
-                "pages_done": done,
-                "pages_total": total_pages,
-                "failed_pages": [],
-                "stage": "ocr_pages",
-            }
-        )
-    if ocr_jobs:
-        workers = max(1, min(OCR_CONCURRENCY, len(ocr_jobs)))
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pageocr") as pool:
-            futures = {pool.submit(_ocr_image, png): i for i, png in ocr_jobs.items()}
-            for fut in as_completed(futures):
-                i = futures[fut]
+    ocr_pages = 0
+    done = 0
+
+    def report_progress() -> None:
+        if progress_cb:
+            progress_cb(
+                {
+                    "pages_done": done,
+                    "pages_total": total_pages,
+                    "failed_pages": sorted(failed_pages),
+                    "stage": "ocr_pages",
+                }
+            )
+
+    def finish_page(i: int, persist: bool = True) -> None:
+        nonlocal done
+        if persist and page_cb and pages_text[i].strip():
+            page_cb(i + 1, pages_text[i])
+        done += 1
+        report_progress()
+
+    workers = max(1, OCR_CONCURRENCY)
+    max_in_flight = workers * 2  # rendered PNGs held at once, hard bound
+    report_progress()
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pageocr") as pool:
+        in_flight: dict = {}  # future -> page index
+
+        def collect(futures) -> None:
+            for fut in futures:
+                i = in_flight.pop(fut)
                 try:
                     ocr_text, meta = fut.result()
                     if len(ocr_text.strip()) > len(pages_text[i]):
@@ -874,24 +882,39 @@ def process_pdf(data: bytes, progress_cb=None, cached_pages=None, page_cb=None) 
                 except Exception as e:
                     log.warning("scanned page %d OCR failed: %s", i + 1, e)
                     failed_pages.append(i + 1)
-                if page_cb and pages_text[i].strip():
-                    page_cb(i + 1, pages_text[i])
-                done += 1
-                if progress_cb:
-                    progress_cb(
-                        {
-                            "pages_done": done,
-                            "pages_total": total_pages,
-                            "failed_pages": sorted(failed_pages),
-                            "stage": "ocr_pages",
-                        }
-                    )
+                finish_page(i)
+
+        for i, page in enumerate(doc):
+            if i + 1 in cached_pages:
+                pages_text[i] = cached_pages[i + 1]
+                finish_page(i, persist=False)
+                continue
+            text = page.get_text().strip()
+            if len(text) >= 20:
+                pages_text[i] = text
+                finish_page(i)
+                continue
+            # Scanned page: render -> submit -> release our reference.
+            # Block on the oldest completions when the bound is reached
+            # so rendering never runs ahead of OCR into memory.
+            while len(in_flight) >= max_in_flight:
+                finished, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                collect(finished)
+            pages_text[i] = text
+            ocr_pages += 1
+            png = page.get_pixmap(dpi=220).tobytes("png")
+            in_flight[pool.submit(_ocr_image, png)] = i
+            del png
+        while in_flight:
+            finished, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+            collect(finished)
+    doc.close()
     text = "\n".join(
         f"[Page {i + 1}]\n{t}" if total_pages > 1 else t for i, t in enumerate(pages_text)
     )
     return text, {
         "pages": total_pages,
-        "ocr_pages": len(ocr_jobs),
+        "ocr_pages": ocr_pages,
         "ocr_passes": ocr_passes,
         "pages_done": total_pages,
         "pages_total": total_pages,
