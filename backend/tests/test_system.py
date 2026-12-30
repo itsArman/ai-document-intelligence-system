@@ -167,7 +167,13 @@ def test_ocr_path():
     if ocr_available():
         assert ocr_engine_name() in ("rapidocr-onnxruntime", "tesseract")
         text, meta = process_document("scan.png", buf.getvalue())
-        assert "INV" in text.upper() and meta["ocr_engine"] == ocr_engine_name()
+        assert "INV" in text.upper()
+        # With Tesseract ben+eng present the merged engine may win; all are valid.
+        assert meta["ocr_engine"] in (
+            ocr_engine_name(),
+            "rapidocr+tesseract-ben+eng-merged",
+            "tesseract-ben+eng",
+        )
     else:
         assert ocr_engine_name() is None
         with pytest.raises(ProcessingError, match="OCR_UNAVAILABLE"):
