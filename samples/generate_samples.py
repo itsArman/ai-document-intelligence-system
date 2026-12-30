@@ -105,6 +105,88 @@ def bangla_image() -> Image.Image | None:
     return img
 
 
+def bangla_recharge_image() -> Image.Image | None:
+    """Synthetic Bangla mobile-recharge success screenshot (phone UI style).
+
+    Coloured gradient header, white card, Bangla labels left / values right
+    — the screenshot layout that used to come out as garbage extracted text
+    because the English OCR pass won over the Bangla one. All data synthetic.
+    """
+    font_path = next((p for p in _BN_FONTS if Path(p).exists()), None)
+    if font_path is None:
+        return None
+    bold_path = font_path.replace("Regular", "Bold")
+    if not Path(bold_path).exists():
+        bold_path = font_path
+    title = ImageFont.truetype(bold_path, 44)
+    label = ImageFont.truetype(font_path, 34)
+    value = ImageFont.truetype(bold_path, 36)
+    # Bengali fonts often lack Latin glyphs (tofu boxes) — draw Latin/digit
+    # runs with a Latin font, Bangla runs with the Bengali font.
+    latin_path = next(
+        (
+            p
+            for p in (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "C:/Windows/Fonts/arialbd.ttf",
+            )
+            if Path(p).exists()
+        ),
+        bold_path,
+    )
+    latin = ImageFont.truetype(latin_path, 36)
+
+    def _runs(text):
+        # Split into Latin vs Bangla runs; drawing char-by-char would break
+        # Bangla conjunct shaping (e.g. নভেম্বর).
+        runs = []
+        for ch in text:
+            bn = ord(ch) >= 0x900
+            if runs and runs[-1][0] == bn:
+                runs[-1][1] += ch
+            else:
+                runs.append([bn, ch])
+        return [(value if bn else latin, run) for bn, run in runs]
+
+    def draw_mixed(draw, x, y, text, fill, anchor_right=False):
+        parts = _runs(text)
+        if anchor_right:
+            x -= sum(draw.textlength(run, font=f) for f, run in parts)
+        for f, run in parts:
+            draw.text((x, y), run, font=f, fill=fill)
+            x += draw.textlength(run, font=f)
+
+    img = Image.new("RGB", (720, 1180), (247, 247, 250))
+    draw = ImageDraw.Draw(img)
+    for y in range(300):  # pink -> orange gradient header
+        t = y / 300
+        draw.line(
+            [(0, y), (720, y)],
+            fill=(int(236 - 30 * t), int(64 + 70 * t), int(122 - 60 * t)),
+        )
+    draw.ellipse([310, 50, 410, 150], fill=(46, 176, 80))
+    draw.line([(335, 100), (355, 122), (388, 78)], fill="white", width=10)
+    draw.text((360, 225), "মোবাইল রিচার্জ সফল", font=title, fill="white", anchor="mm")
+    draw.rounded_rectangle([40, 340, 680, 1060], radius=24, fill="white")
+    draw.ellipse([70, 380, 140, 450], fill=(236, 64, 122))
+    draw_mixed(draw, 165, 390, "Mahidul", (30, 30, 30))
+    draw_mixed(draw, 165, 438, "01335-169622", (90, 90, 90))
+    rows = [
+        ("পরিমাণ", "৳160.00"),
+        ("খরচ", "৳0"),
+        ("ট্রানজেকশন আইডি", "76BQY54T"),
+        ("সময়", "16 নভেম্বর 2026, 10:52 AM"),
+        ("সর্বমোট", "৳160.00"),
+    ]
+    y = 520
+    for lab, val in rows:
+        draw.line([(70, y - 18), (650, y - 18)], fill=(235, 235, 240), width=2)
+        draw.text((70, y), lab, font=label, fill=(90, 90, 90))
+        draw_mixed(draw, 650, y, val, (30, 30, 30), anchor_right=True)
+        y += 105
+    return img
+
+
 def main() -> None:
     img = base_image()
     img.save(HERE / "sample-invoice-scan.png")
@@ -143,6 +225,9 @@ def main() -> None:
         bn.save(HERE / "sample-invoice-bangla.png")
         bn.rotate(5, expand=True, fillcolor="white").save(HERE / "sample-invoice-bangla-skew.png")
         bn.filter(ImageFilter.GaussianBlur(1.8)).save(HERE / "sample-invoice-bangla-blurred.png")
+    recharge = bangla_recharge_image()
+    if recharge is not None:
+        recharge.save(HERE / "sample-bangla-recharge.png")
     print("samples regenerated in", HERE)
 
 
