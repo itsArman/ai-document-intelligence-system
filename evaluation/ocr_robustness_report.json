@@ -16,7 +16,7 @@
   "results": {
     "clean": {
       "status": "completed",
-      "seconds": 2.44,
+      "seconds": 2.41,
       "fields_correct": "9/9",
       "all_fields_correct": true,
       "ocr_meta": {
@@ -76,7 +76,7 @@
     },
     "skew_3deg": {
       "status": "completed",
-      "seconds": 1.66,
+      "seconds": 1.71,
       "fields_correct": "9/9",
       "all_fields_correct": true,
       "ocr_meta": {
@@ -136,7 +136,7 @@
     },
     "skew_7deg": {
       "status": "completed",
-      "seconds": 2.01,
+      "seconds": 1.99,
       "fields_correct": "9/9",
       "all_fields_correct": true,
       "ocr_meta": {
@@ -196,7 +196,7 @@
     },
     "skew_neg5deg": {
       "status": "completed",
-      "seconds": 1.9,
+      "seconds": 1.99,
       "fields_correct": "9/9",
       "all_fields_correct": true,
       "ocr_meta": {
@@ -256,7 +256,7 @@
     },
     "rotated_90": {
       "status": "completed",
-      "seconds": 5.41,
+      "seconds": 5.09,
       "fields_correct": "9/9",
       "all_fields_correct": true,
       "ocr_meta": {
@@ -316,7 +316,7 @@
     },
     "rotated_180": {
       "status": "completed",
-      "seconds": 1.28,
+      "seconds": 1.29,
       "fields_correct": "9/9",
       "all_fields_correct": true,
       "ocr_meta": {
@@ -376,14 +376,14 @@
     },
     "blurred": {
       "status": "completed",
-      "seconds": 10.62,
+      "seconds": 5.52,
       "fields_correct": "9/9",
       "all_fields_correct": true,
       "ocr_meta": {
         "method": "ocr_image",
         "ocr_engine": "rapidocr-onnxruntime",
-        "ocr_pass": "rotate_270",
-        "ocr_passes_tried": 7
+        "ocr_pass": "adaptive_threshold",
+        "ocr_passes_tried": 3
       },
       "fields": {
         "invoice_number": {
@@ -432,11 +432,11 @@
           "correct": true
         }
       },
-      "extracted_text_preview": "Total: 220.00 Tax: 20.00 Subtotal:200.00 Widget B|1 | 100.00 | 100.00 Widget A|2|50.00|100.00 Currency: USD Customer:Care HomeServices Supplier: Dhaka Traders Ltd InvoiceDate:2026-12-15 InvoiceNumber:INV-2026-001 INVOICE"
+      "extracted_text_preview": "INVOICE\nInvoice Number: INV-2026-001\nlnvoice Date: 2026-12-1s\nSupplier: Dhaka Traders Ltd\nCustomer: Care Home Services\nCurrency: UsD\nWidget A 1 2 1 50.00 1 100.00\nWidget B 1 1 1 100.00 1 100.00\nSubtotal: 200.00\nTax: 20.00\nTotal: 220.00"
     },
     "noisy": {
       "status": "completed",
-      "seconds": 1.29,
+      "seconds": 1.11,
       "fields_correct": "9/9",
       "all_fields_correct": true,
       "ocr_meta": {
@@ -496,7 +496,7 @@
     },
     "low_contrast": {
       "status": "completed",
-      "seconds": 1.23,
+      "seconds": 1.17,
       "fields_correct": "9/9",
       "all_fields_correct": true,
       "ocr_meta": {
@@ -556,7 +556,7 @@
     },
     "dark": {
       "status": "completed",
-      "seconds": 1.2,
+      "seconds": 1.22,
       "fields_correct": "9/9",
       "all_fields_correct": true,
       "ocr_meta": {
@@ -616,14 +616,14 @@
     },
     "jpeg_q30": {
       "status": "completed",
-      "seconds": 3.29,
+      "seconds": 1.38,
       "fields_correct": "9/9",
       "all_fields_correct": true,
       "ocr_meta": {
         "method": "ocr_image",
         "ocr_engine": "rapidocr-onnxruntime",
-        "ocr_pass": "enhanced_clahe_sharpen",
-        "ocr_passes_tried": 2
+        "ocr_pass": "original",
+        "ocr_passes_tried": 1
       },
       "fields": {
         "invoice_number": {
@@ -672,18 +672,18 @@
           "correct": true
         }
       },
-      "extracted_text_preview": "INVOICE\nInvoice Number: INV-2026-001\nInvoice Date: 2026-12-15\nSupplier: Dhaka Traders Ltd\nCustomer: Care Home Services\nCurrency: USD\nWidget A |2 |50.00 | 100.00\nWidget B | 1 | 100.00 | 100.00\nSubtotal: 200.00\nTax: 20.00\nTotal: 220.00"
+      "extracted_text_preview": "INVOICE\nInvoiceNumber:INV-2026-001\nInvoiceDate:2026-12-15\nSupplier:Dhaka Traders Ltd\nCustomer:CareHomeServices\nCurrency: USD\nWidget A |2 |50.00 | 100.00\nWidget B | 1|100.00 |100.00\nSubtotal:200.00\nTax: 20.00\nTotal:220.00"
     },
     "low_res": {
       "status": "completed",
-      "seconds": 3.69,
+      "seconds": 2.41,
       "fields_correct": "9/9",
       "all_fields_correct": true,
       "ocr_meta": {
         "method": "ocr_image",
         "ocr_engine": "rapidocr-onnxruntime",
         "ocr_pass": "original_upscaled",
-        "ocr_passes_tried": 2
+        "ocr_passes_tried": 1
       },
       "fields": {
         "invoice_number": {
@@ -736,14 +736,14 @@
     },
     "blur_skew_lowcontrast": {
       "status": "completed",
-      "seconds": 8.89,
+      "seconds": 1.91,
       "fields_correct": "9/9",
       "all_fields_correct": true,
       "ocr_meta": {
         "method": "ocr_image",
         "ocr_engine": "rapidocr-onnxruntime",
-        "ocr_pass": "adaptive_threshold",
-        "ocr_passes_tried": 4
+        "ocr_pass": "original",
+        "ocr_passes_tried": 1
       },
       "fields": {
         "invoice_number": {
@@ -792,7 +792,7 @@
           "correct": true
         }
       },
-      "extracted_text_preview": "INVOICE\ninvoice Number: 1NV-2026-001\ninvoice Date: 2026-12-15\nSupplier: Dhaka Traders Ltd\nCustomer: Care Home Services\nCurrency: USD\nWidget A / 2 1 50.00 1 100.00\nWidget B |1 l 100.00 | 100.00\nSubtotal: 200.00\nTax: 20.00\nTotal: 220.00"
+      "extracted_text_preview": "INVOICE\nInvoiceNumber:INV-2026-001\nInvoice Date:2026-12-15\nSupplier: Dhaka Traders Ltd\nCustomer:CareHomeServices\nCurrency:USD\nWidget A |2|50.00 |100.00\nWidgetB |1|100.00|100.00\nSubtotal:200.00\nTax: 20.00\nTotal:220.00"
     }
   }
 }

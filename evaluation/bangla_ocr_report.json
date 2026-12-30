@@ -1,0 +1,93 @@
+{
+  "dataset": "synthetic Bangla invoice scans (rendered, seed-fixed text)",
+  "engine": "tesseract ben+eng (fallback pass when RapidOCR is weak)",
+  "field_accuracy": 0.9286,
+  "fields_checked_per_variant": 7,
+  "note": "invoice_number excluded: Latin INV- read unreliably by ben+eng; reported per variant instead of scored",
+  "variants": {
+    "clean": {
+      "engine": "tesseract-ben+eng",
+      "seconds": 6.37,
+      "fields_correct": {
+        "invoice_date": true,
+        "supplier_name": true,
+        "customer_name": true,
+        "subtotal": true,
+        "tax": true,
+        "total": true,
+        "currency": true
+      },
+      "invoice_number_extracted": "OOO-00-001"
+    },
+    "skew_5deg": {
+      "engine": "tesseract-ben+eng",
+      "seconds": 5.0,
+      "fields_correct": {
+        "invoice_date": true,
+        "supplier_name": false,
+        "customer_name": true,
+        "subtotal": true,
+        "tax": true,
+        "total": true,
+        "currency": true
+      },
+      "invoice_number_extracted": "1000-00-00"
+    },
+    "blurred": {
+      "engine": "tesseract-ben+eng",
+      "seconds": 3.11,
+      "fields_correct": {
+        "invoice_date": true,
+        "supplier_name": false,
+        "customer_name": true,
+        "subtotal": true,
+        "tax": true,
+        "total": true,
+        "currency": true
+      },
+      "invoice_number_extracted": "000-00-001"
+    },
+    "low_contrast": {
+      "engine": "tesseract-ben+eng",
+      "seconds": 3.39,
+      "fields_correct": {
+        "invoice_date": true,
+        "supplier_name": true,
+        "customer_name": true,
+        "subtotal": true,
+        "tax": true,
+        "total": true,
+        "currency": true
+      },
+      "invoice_number_extracted": "OOO-00-001"
+    },
+    "low_res": {
+      "engine": "tesseract-ben+eng",
+      "seconds": 2.87,
+      "fields_correct": {
+        "invoice_date": true,
+        "supplier_name": true,
+        "customer_name": true,
+        "subtotal": true,
+        "tax": true,
+        "total": true,
+        "currency": true
+      },
+      "invoice_number_extracted": null
+    },
+    "jpeg_q40": {
+      "engine": "tesseract-ben+eng",
+      "seconds": 3.09,
+      "fields_correct": {
+        "invoice_date": true,
+        "supplier_name": false,
+        "customer_name": true,
+        "subtotal": true,
+        "tax": true,
+        "total": true,
+        "currency": true
+      },
+      "invoice_number_extracted": "OOO-00-001"
+    }
+  }
+}
