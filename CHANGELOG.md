@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.9.1 — CI audit fix: vite 7 (2026-12-30)
+- GitHub CI frontend job failed `npm audit --audit-level=high`:
+  esbuild <=0.24.2 / vite <=6.4.5 (GHSA-67mh-4wv8-2f99). Upgraded
+  vite ^5.4.0 -> ^7.3.8 and @vitejs/plugin-react ^4.3.1 -> ^5.2.0;
+  lockfile now resolves esbuild 0.28.2. Build and dev server verified
+  locally; npm audit endpoint is policy-blocked on the dev host, so
+  the clean audit itself is verified by CI.
+
 ## 1.9.0 — Lightweight performance modes (2026-12-30)
 - Profiling (20-image batch, this host): idle RSS after /health 165 MB,
   startup 1.29 s, peak RSS 1,433 MB, 18.3 docs/min. Cause: /health
