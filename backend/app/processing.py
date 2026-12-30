@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 
 log = logging.getLogger("docintel.processing")
 
@@ -41,6 +42,55 @@ class ProcessingError(Exception):
     """Raised with a stable machine-readable code prefix, e.g. CORRUPTED_PDF."""
 
 
+# --- Performance mode (lightweight default for office PCs) -----------------
+# light:    2 workers, 1 OCR at a time, 1600px OCR cap, 2 Bangla passes
+# balanced: 3 workers, 1 OCR at a time, 2000px cap, 2 Bangla passes (default)
+# max:      4 workers, 4 OCR at a time, 2400px cap, 4 Bangla passes (old)
+# OCR is the heavy part (ONNX + OpenCV variants + Tesseract subprocesses);
+# running 4 at once peaked >1.4 GB RSS in profiling, while the ONNX engine
+# is already multithreaded internally, so serialising OCR loses little
+# throughput and cuts peak memory several-fold. Light formats (PDF/sheets)
+# still process in parallel on the other workers.
+PERFORMANCE_MODE = os.getenv("PERFORMANCE_MODE", "balanced").lower()
+if PERFORMANCE_MODE not in ("light", "balanced", "max"):
+    PERFORMANCE_MODE = "balanced"
+_PRESETS = {
+    "light": {
+        "workers": 2,
+        "ocr_concurrency": 1,
+        "ocr_max_px": 1600,
+        "bangla_passes": 2,
+        "onnx_threads": 2,
+    },
+    "balanced": {
+        "workers": 3,
+        "ocr_concurrency": 1,
+        "ocr_max_px": 2000,
+        "bangla_passes": 2,
+        "onnx_threads": 2,
+    },
+    "max": {
+        "workers": 4,
+        "ocr_concurrency": 4,
+        "ocr_max_px": 2400,
+        "bangla_passes": 4,
+        "onnx_threads": -1,
+    },
+}
+PRESET = _PRESETS[PERFORMANCE_MODE]
+OCR_CONCURRENCY = max(1, int(os.getenv("OCR_CONCURRENCY", str(PRESET["ocr_concurrency"]))))
+_ocr_semaphore = threading.BoundedSemaphore(OCR_CONCURRENCY)
+
+
+def performance_info() -> dict:
+    return {
+        "performance_mode": PERFORMANCE_MODE,
+        "ocr_concurrency": OCR_CONCURRENCY,
+        "ocr_max_px": PRESET["ocr_max_px"],
+        "ocr_engine_loaded": _rapidocr_engine is not None,
+    }
+
+
 _rapidocr_engine = None
 _rapidocr_failed = False
 
@@ -53,7 +103,12 @@ def _get_rapidocr():
     try:
         from rapidocr_onnxruntime import RapidOCR
 
-        _rapidocr_engine = RapidOCR()
+        threads = PRESET["onnx_threads"]
+        _rapidocr_engine = (
+            RapidOCR(intra_op_num_threads=threads, inter_op_num_threads=1)
+            if threads > 0
+            else RapidOCR()
+        )
     except Exception:
         _rapidocr_failed = True
     return _rapidocr_engine
@@ -144,8 +199,12 @@ def bangla_ocr_status() -> dict:
 
 
 def ocr_engine_name() -> str | None:
-    """Which OCR engine will actually run (RapidOCR preferred, Tesseract fallback)."""
-    if _get_rapidocr() is not None:
+    """Which OCR engine will run. Does NOT load it: the engine (and its
+    ~150 MB of ONNX sessions) loads lazily on the first image, so idle
+    startup/health stays light."""
+    import importlib.util
+
+    if _rapidocr_engine is not None or importlib.util.find_spec("rapidocr_onnxruntime"):
         return "rapidocr-onnxruntime"
     if tesseract_cmd() is not None:
         return "tesseract"
@@ -403,26 +462,30 @@ def _variants(img):
         import cv2
     except Exception:
         return
+    cv2.setNumThreads(2)
     gray = cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2GRAY)
     clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8)).apply(gray)
-    if clahe.shape[1] < 1600:
+    if max(clahe.shape) < 1200:  # upscale small scans only; cap by max dim
         clahe = cv2.resize(clahe, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
     blur = cv2.GaussianBlur(clahe, (0, 0), 3)
     yield "enhanced_clahe_sharpen", _to_pil(cv2.addWeighted(clahe, 1.8, blur, -0.8, 0))
     deskewed = _deskew(gray)
     if deskewed is not None:
         yield "deskew", _to_pil(deskewed)
+    # Rotations before the expensive threshold/denoise variants: a rotated
+    # scan is common and cheap to fix; fastNlMeansDenoising is the single
+    # most expensive variant and is now tried last.
+    for angle in (90, 270, 180):
+        yield f"rotate_{angle}", rgb.rotate(angle, expand=True, fillcolor="white")
     thr = cv2.adaptiveThreshold(
         gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 12
     )
-    if thr.shape[1] < 1600:
+    if max(thr.shape) < 1200:
         thr = cv2.resize(thr, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
     yield "adaptive_threshold", _to_pil(thr)
     den = cv2.fastNlMeansDenoising(gray, None, 18, 7, 21)
     blur2 = cv2.GaussianBlur(den, (0, 0), 3)
     yield "denoise_sharpen", _to_pil(cv2.addWeighted(den, 1.6, blur2, -0.6, 0))
-    for angle in (90, 270, 180):
-        yield f"rotate_{angle}", rgb.rotate(angle, expand=True, fillcolor="white")
     if float(gray.mean()) < 110:
         yield "inverted", _to_pil(255 - gray)
 
@@ -560,15 +623,16 @@ def _tesseract_variants(img):
     from PIL import Image, ImageOps
 
     yield "bangla_tesseract", img, 6, 1.0
-    yield "bangla_tesseract_psm4", img, 4, 1.0
     scale = 2.0 if max(img.size) < 1600 else 1.0
     big = img.resize((int(img.width * scale), int(img.height * scale)), Image.LANCZOS)
     gray = ImageOps.autocontrast(ImageOps.grayscale(big))
     yield "bangla_tesseract_gray_psm4", gray, 4, scale
-    yield "bangla_tesseract_gray_psm6", gray, 6, scale
+    if PRESET["bangla_passes"] > 2:  # max mode: the two extra passes
+        yield "bangla_tesseract_psm4", img, 4, 1.0
+        yield "bangla_tesseract_gray_psm6", gray, 6, scale
 
 
-def _ocr_image(data: bytes) -> tuple[str, dict]:
+def _ocr_image_inner(data: bytes) -> tuple[str, dict]:
     """Multi-pass OCR; returns (best text, metadata incl. chosen pass)."""
     from PIL import Image
 
@@ -581,8 +645,9 @@ def _ocr_image(data: bytes) -> tuple[str, dict]:
         raise ProcessingError(f"CORRUPTED_IMAGE: {e}") from e
     if img.mode not in ("L", "RGB"):
         img = img.convert("RGB")
-    if max(img.size) > 2400:  # very large scans: cap OCR cost, keep legibility
-        scale = 2400 / max(img.size)
+    cap = PRESET["ocr_max_px"]
+    if max(img.size) > cap:  # very large scans: cap OCR cost, keep legibility
+        scale = cap / max(img.size)
         from PIL import Image as _Image
 
         img = img.resize((int(img.width * scale), int(img.height * scale)), _Image.LANCZOS)
@@ -675,6 +740,12 @@ def _ocr_image(data: bytes) -> tuple[str, dict]:
         "ocr_score": round(best_score, 1),
         "ocr_confidence": round(best_conf, 4) if best_conf is not None else None,
     }
+
+
+def _ocr_image(data: bytes) -> tuple[str, dict]:
+    """OCR under the mode's concurrency cap (see PERFORMANCE_MODE)."""
+    with _ocr_semaphore:
+        return _ocr_image_inner(data)
 
 
 def ocr_image_bytes(data: bytes) -> str:

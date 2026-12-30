@@ -156,9 +156,18 @@ def documents_by_ids(ids: list[str]) -> list[dict]:
 
 
 def list_documents(
-    limit: int = 200, offset: int = 0, status: str | None = None, manual_review: bool | None = None
+    limit: int = 200,
+    offset: int = 0,
+    status: str | None = None,
+    manual_review: bool | None = None,
+    summary: bool = False,
 ) -> list[dict]:
-    """Newest first, with optional status/manual-review filters + pagination."""
+    """Newest first, with optional status/manual-review filters + pagination.
+
+    summary=True (dashboard list/polling) omits the heavy columns
+    (extracted_text, ai_decision) so a 50-row poll stays a few KB;
+    detail/export/search fetch full rows.
+    """
     where, params = [], []
     if status:
         where.append("status=?")
@@ -166,7 +175,15 @@ def list_documents(
     if manual_review is not None:
         where.append("manual_review=?")
         params.append(int(manual_review))
-    sql = "SELECT * FROM documents"
+    cols = (
+        "*"
+        if not summary
+        else (
+            "id, filename, status, size_bytes, content_hash, result_json, "
+            "validation_errors, manual_review, error, processing_meta, created_at, updated_at"
+        )
+    )
+    sql = f"SELECT {cols} FROM documents"
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY created_at DESC LIMIT ? OFFSET ?"

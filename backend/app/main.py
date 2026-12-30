@@ -36,6 +36,7 @@ from .ai_decision import run_ai_decisions
 from .articul8_client import get_client as get_articul8_client
 from .extraction import extract_invoice
 from .processing import (
+    PRESET,
     SUPPORTED,
     ProcessingError,
     QuarantineError,
@@ -43,6 +44,7 @@ from .processing import (
     bangla_ocr_status,
     ocr_available,
     ocr_engine_name,
+    performance_info,
     process_document,
 )
 from .security import RedactingFilter, apply_security_headers, client_ip, csv_safe_row, host_allowed
@@ -60,7 +62,9 @@ MAX_UPLOAD_BYTES = int(float(os.getenv("MAX_UPLOAD_MB", "25")) * 1024 * 1024)
 MAX_FILES = int(os.getenv("MAX_FILES_PER_UPLOAD", "2000"))
 RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MINUTE", "1200"))
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", os.path.join(os.path.dirname(__file__), "..", "uploads"))
-WORKER_CONCURRENCY = max(1, int(os.getenv("WORKER_CONCURRENCY", str(min(4, os.cpu_count() or 2)))))
+WORKER_CONCURRENCY = max(
+    1, int(os.getenv("WORKER_CONCURRENCY", str(min(PRESET["workers"], os.cpu_count() or 2))))
+)
 CORS_ORIGINS = [
     o.strip()
     for o in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
@@ -294,6 +298,7 @@ def health():
         "bangla_ocr_available": bangla_ocr_available(),
         "bangla_ocr": bangla_ocr_status(),
         "worker_concurrency": WORKER_CONCURRENCY,
+        **performance_info(),
         "max_files_per_upload": MAX_FILES,
     }
 
@@ -396,7 +401,7 @@ def documents(
         "total": db.count_documents(status, manual_review),
         "limit": limit,
         "offset": offset,
-        "documents": db.list_documents(limit, offset, status, manual_review),
+        "documents": db.list_documents(limit, offset, status, manual_review, summary=True),
     }
 
 
