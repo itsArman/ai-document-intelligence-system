@@ -6,8 +6,8 @@
   "note": "invoice_number excluded: Latin INV- read unreliably by ben+eng; reported per variant instead of scored",
   "variants": {
     "clean": {
-      "engine": "tesseract-ben+eng",
-      "seconds": 6.37,
+      "engine": "rapidocr+tesseract-ben+eng-merged",
+      "seconds": 9.12,
       "fields_correct": {
         "invoice_date": true,
         "supplier_name": true,
@@ -17,11 +17,11 @@
         "total": true,
         "currency": true
       },
-      "invoice_number_extracted": "OOO-00-001"
+      "invoice_number_extracted": "000-00-001"
     },
     "skew_5deg": {
-      "engine": "tesseract-ben+eng",
-      "seconds": 5.0,
+      "engine": "rapidocr+tesseract-ben+eng-merged",
+      "seconds": 7.06,
       "fields_correct": {
         "invoice_date": true,
         "supplier_name": false,
@@ -31,11 +31,11 @@
         "total": true,
         "currency": true
       },
-      "invoice_number_extracted": "1000-00-00"
+      "invoice_number_extracted": "700-00-001"
     },
     "blurred": {
-      "engine": "tesseract-ben+eng",
-      "seconds": 3.11,
+      "engine": "rapidocr+tesseract-ben+eng-merged",
+      "seconds": 6.1,
       "fields_correct": {
         "invoice_date": true,
         "supplier_name": false,
@@ -48,8 +48,8 @@
       "invoice_number_extracted": "000-00-001"
     },
     "low_contrast": {
-      "engine": "tesseract-ben+eng",
-      "seconds": 3.39,
+      "engine": "rapidocr+tesseract-ben+eng-merged",
+      "seconds": 5.78,
       "fields_correct": {
         "invoice_date": true,
         "supplier_name": true,
@@ -59,11 +59,11 @@
         "total": true,
         "currency": true
       },
-      "invoice_number_extracted": "OOO-00-001"
+      "invoice_number_extracted": "000-00-001"
     },
     "low_res": {
-      "engine": "tesseract-ben+eng",
-      "seconds": 2.87,
+      "engine": "rapidocr+tesseract-ben+eng-merged",
+      "seconds": 6.76,
       "fields_correct": {
         "invoice_date": true,
         "supplier_name": true,
@@ -73,11 +73,11 @@
         "total": true,
         "currency": true
       },
-      "invoice_number_extracted": null
+      "invoice_number_extracted": "000-00-001"
     },
     "jpeg_q40": {
-      "engine": "tesseract-ben+eng",
-      "seconds": 3.09,
+      "engine": "rapidocr+tesseract-ben+eng-merged",
+      "seconds": 6.78,
       "fields_correct": {
         "invoice_date": true,
         "supplier_name": false,
@@ -87,7 +87,7 @@
         "total": true,
         "currency": true
       },
-      "invoice_number_extracted": "OOO-00-001"
+      "invoice_number_extracted": "000-00-001"
     }
   }
 }
