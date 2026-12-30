@@ -2,7 +2,7 @@
 
 ## Verified done
 - [x] Backend FastAPI+SQLite, Tasks 1-7 (upload/process/extract/validate/API/search/UI/tests)
-- [x] **100 pytest tests passing** (incl. degraded OCR variants, security,
+- [x] **103 pytest tests passing** (incl. degraded OCR variants, security,
       pagination/export/history, batch upload, large PDF, Articul8 advisory
       layer + local-LLM guardrails, all mocked)
 - [x] Evaluation: 20 synthetic invoices, 20/20 success, 99.37% field accuracy
@@ -24,6 +24,10 @@
       locally: 1 known Pillow CVE-2026-137940 (ImageMath, unused here, no
       fix released; ignored in CI with justification). npm audit could
       not run on this host (registry policy 403); CI runs it.
+- [x] Lightweight modes (1.9.0): PERFORMANCE_MODE light/balanced/max
+      (default balanced), OCR serialised + lazy engine + summary polling;
+      profiled 20 images: idle 165->52 MB, peak 1433->~780 MB,
+      18.3->33.5 docs/min; degraded 13/13 and Bangla merge unchanged
 - [x] Line-item names (1.8.0): pipe, `x qty @ price = amount`, plain
       table rows, English/Bangla header blocks, spreadsheet item tables;
       dataset sample exact-name rate 2.5% -> 77.8% (digital/spreadsheet

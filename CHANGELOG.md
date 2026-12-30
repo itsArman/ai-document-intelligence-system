@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.9.0 — Lightweight performance modes (2026-12-30)
+- Profiling (20-image batch, this host): idle RSS after /health 165 MB,
+  startup 1.29 s, peak RSS 1,433 MB, 18.3 docs/min. Cause: /health
+  loaded the OCR engine, 4 workers ran OCR concurrently (ONNX +
+  OpenCV variants + Tesseract subprocesses), list polling carried
+  full extracted_text.
+- `PERFORMANCE_MODE=light|balanced|max`, default balanced: 3 workers
+  but OCR serialised to 1 at a time (ONNX intra-op threads capped at
+  2), lazy OCR engine load, 2000px OCR cap, 2 Bangla Tesseract
+  passes, rotation variants before expensive denoise, variant
+  upscale capped by max dimension, summary list rows, 5 s polling.
+- After: idle 52 MB, startup ~0.6-1.1 s, peak ~780 MB,
+  33.5 docs/min on the same 20 images. Degraded robustness still
+  13/13; Bangla recharge merged text unchanged.
+
 ## 1.8.0 — Line-item names actually extracted (2026-12-30)
 - Root cause: the parser only knew pipe rows and `qty x price = amount`
   with 2-decimal prices and Latin-only names. The common

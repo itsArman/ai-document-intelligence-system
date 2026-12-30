@@ -248,10 +248,21 @@ uploads in `backend/uploads/` (`UPLOAD_DIR`). Schema, ERD and indexes:
   Missing structured values = null, never invented.
   Validation math: total = subtotal + tax - discount + shipping.
 - **Limits (env-configurable):** `MAX_FILES_PER_UPLOAD=2000`,
-  `MAX_UPLOAD_MB=25` per file, `WORKER_CONCURRENCY` parallel workers
-  (default min(4, cores)); uploads stream to disk, PDFs/spreadsheets are
+  `MAX_UPLOAD_MB=25` per file, `WORKER_CONCURRENCY` parallel workers;
+  uploads stream to disk, PDFs/spreadsheets are
   processed before slow OCR images. Ambiguous slash dates are read
   day-first (BD convention) unless a part cannot be a month/day.
+- **Lightweight performance modes:** `PERFORMANCE_MODE=light|balanced|max`
+  (default **balanced**, sized for an office PC). OCR — the heavy part —
+  runs **1 image at a time** in light/balanced (the ONNX engine is
+  already multithreaded; 4 parallel OCR jobs peaked over 1.4 GB RSS in
+  profiling, serial OCR peaks around 0.78 GB and is faster overall),
+  while PDFs/spreadsheets still process in parallel. The OCR engine
+  loads lazily on the first image (idle backend ~52 MB, health does not
+  load it), Bangla merge uses 2 Tesseract passes instead of 4, OCR
+  input is capped at 2000px (1600 light / 2400 max), and dashboard
+  polling uses summary rows without `extracted_text`. `max` restores
+  the old 4-worker/4-OCR behaviour. Dashboard header shows the mode.
 - **Export:** one click exports **all** documents (every status) to a
   single CSV (UTF-8 BOM for Excel/Bangla) or JSON, streamed row by row:
   all fields, item names + line items, extra fields, validation errors, AI decision,
