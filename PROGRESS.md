@@ -57,6 +57,12 @@
 - [x] Easy setup mode: clone -> START.bat/./start.sh -> installs +
       starts + opens dashboard (run.py launcher, Python 3.12 detection,
       npm.cmd, Tesseract check, fast re-runs); verified from fresh copy
+- [x] Dashboard detail panel keyed by ID above table + Load more (70 tests)
+- [x] Selection export (checkboxes, Export selected CSV/JSON, ?ids= cap
+      5000) + Bangla OCR auto-setup (winget install on Windows, ben+eng
+      traineddata download to project tessdata/, health reason); verified
+      on dev host: real ben+eng download + Bangla sample OCR via project
+      tessdata. Windows winget/UAC path untested on a real Windows PC.
 
 ## Provided but untested (honest)
 - [ ] Docker + docker-compose (no Docker on dev host; YAML validated)
