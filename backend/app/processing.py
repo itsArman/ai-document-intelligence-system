@@ -724,6 +724,67 @@ def process_pdf(data: bytes) -> tuple[str, dict]:
     }
 
 
+_SHEET_NAME_WORDS = ("description", "item", "product", "particulars", "বিবরণ", "পণ্যের নাম", "পণ্য")
+_SHEET_COL_WORDS = {
+    "quantity": ("quantity", "qty", "পরিমাণ", "সংখ্যা"),
+    "unit_price": ("unit price", "price", "rate", "দর", "একক মূল্য", "মূল্য"),
+    "amount": ("amount", "total", "মোট", "টাকা"),
+}
+
+
+def _sheet_item_header(cells: list[str]):
+    """(name_col, {col: kind}) if the row is an item-table header.
+
+    Structured rows keep their column meaning here instead of being
+    flattened to "Name: qty" label lines that lose the item name.
+    """
+    name_col, cols = None, {}
+    for i, cell in enumerate(cells):
+        low = re.sub(r"\s+", " ", cell.lower()).strip(" :#")
+        if not low:
+            continue
+        if name_col is None and any(w == low or low.startswith(w + " ") for w in _SHEET_NAME_WORDS):
+            name_col = i
+            continue
+        for kind, words in _SHEET_COL_WORDS.items():
+            if kind not in cols.values() and any(
+                w == low or low.startswith(w + " ") or low.endswith(" " + w) for w in words
+            ):
+                cols[i] = kind
+                break
+    if name_col is not None and len(cols) >= 2:
+        return name_col, cols
+    return None
+
+
+def _emit_sheet_item(lines, cells, name_col, item_cols) -> bool:
+    """Emit one canonical ``name | qty | price | amount`` line."""
+    from .extraction import _num
+
+    name = cells[name_col] if name_col < len(cells) else ""
+    if not name or not re.search(r"[A-Za-z\u0980-\u09FF]", name):
+        return False
+    if re.match(
+        r"(?i)^(sub\s*total|grand\s*total|total|tax|vat|discount|shipping|"
+        r"উপমোট|সর্বমোট|মোট|ভ্যাট|ছাড়)\b",
+        name,
+    ):
+        return False
+    vals = {}
+    for idx, kind in item_cols.items():
+        vals[kind] = _num(cells[idx]) if idx < len(cells) else None
+    if vals.get("amount") is None and vals.get("quantity") and vals.get("unit_price"):
+        vals["amount"] = round(vals["quantity"] * vals["unit_price"], 2)
+    if vals.get("amount") is None:
+        return False
+    fmt = lambda v: "-" if v is None else f"{v:g}"  # noqa: E731
+    lines.append(
+        f"{name} | {fmt(vals.get('quantity'))} | "
+        f"{fmt(vals.get('unit_price'))} | {fmt(vals.get('amount'))}"
+    )
+    return True
+
+
 def process_spreadsheet(data: bytes, ext: str) -> tuple[str, dict]:
     """Parse CSV/XLSX/XLS (all sheets); label:value rows normalised so the
     same extraction rules apply across PDF, Excel and CSV."""
@@ -750,9 +811,19 @@ def process_spreadsheet(data: bytes, ext: str) -> tuple[str, dict]:
         if rows > _env_int("MAX_SHEET_ROWS", 200000):
             raise QuarantineError("QUARANTINED_SPREADSHEET_TOO_LARGE: too many rows")
         lines.append(f"[Sheet: {name}]")
+        item_cols = None  # {column index: qty/price/amount} under a header row
+        name_col = 0
         for _, row in df.iterrows():
             cells = [str(c).strip() for c in row.tolist()]
             if not any(cells):
+                item_cols = None
+                continue
+            header = _sheet_item_header(cells)
+            if header is not None:
+                name_col, item_cols = header
+                lines.append(" | ".join(c for c in cells if c))
+                continue
+            if item_cols is not None and _emit_sheet_item(lines, cells, name_col, item_cols):
                 continue
             if (
                 len(cells) >= 2

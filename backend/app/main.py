@@ -744,6 +744,9 @@ def _export_row(d: dict, dynamic_names: list[str] | None = None) -> dict:
     for name in dynamic_names or []:
         row[name] = extra.get(name, "")
     row["fields"] = json.dumps(r.get("fields") or {}, ensure_ascii=False)
+    row["item_names"] = "; ".join(
+        str(i.get("description")) for i in (r.get("line_items") or []) if i.get("description")
+    )
     row["line_items"] = json.dumps(r.get("line_items") or [], ensure_ascii=False)
     row["extra_fields"] = json.dumps(r.get("extra_fields") or {}, ensure_ascii=False)
     row["validation_errors"] = ";".join(e["code"] for e in (d.get("errors") or []))

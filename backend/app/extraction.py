@@ -269,6 +269,7 @@ _ITEM_LABELS = (
     "description",
     "item",
     "items",
+    "line items",
     "subtotal",
     "sub total",
     "total",
@@ -281,71 +282,237 @@ _ITEM_LABELS = (
     "currency",
     "amount payable",
     "balance due",
+    "page",
+    "date",
+    "quantity",
+    "qty",
+    "unit price",
+    "price",
+    "amount",
+    "বিবরণ",
+    "পণ্যের নাম",
+    "পণ্য",
+    "পরিমাণ",
+    "দর",
+    "মোট",
+    "সর্বমোট",
+    "উপমোট",
 )
+
+# A numeric table cell: optional currency, thousand separators, optional
+# decimals (prices are often whole taka: "750", not only "750.00"), OCR
+# digit confusions tolerated inside the token.
+_CELL = rf"(?:{_CUR}\s*)?[-+]?{_DIGIT}[\dOIl,]*(?:\.\d{{1,2}})?"
+_QTY = rf"[-+]?{_DIGIT}[\dOIl,]*(?:\.\d{{1,3}})?"
+# Item names: Latin or Bangla, may contain digits/units/punctuation
+# ("Cotton Shirt (Blue)", "Rice & Oil 5kg", "চাল ৫ কেজি" after digit
+# normalisation). Must start with a letter so dates/ids never qualify.
+_NAME = r"[A-Za-z\u0980-\u09FF][A-Za-z0-9\u0980-\u09FF .\-&()/+'%]*?"
+_SERIAL = r"(?:#?\d{1,3}\s*[.)]\s*|[-*•]\s*)?"
+
+# Lines that end an item block: totals/tax/discount/shipping/payment
+# summary rows, English or Bangla, label form only ("Total: 220.00",
+# "সর্বমোট ৳160.00") so an item like "Total Care Shampoo 2 100 200"
+# is not mistaken for the summary.
+_STOP_LINE = re.compile(
+    r"^(?:sub\s*total|grand\s*total|total|tax|vat|gst|discount|shipping|"
+    r"delivery(?:\s*charge)?|balance\s*due|amount\s*(?:paid|payable|due)|"
+    r"paid|payment\s*terms|terms|thank|notes?|উপমোট|সর্বমোট|মোট(?:\s*টাকা)?|"
+    r"ভ্যাট|কর|ছাড়|ডেলিভারি|পরিবহন|বকেয়া|পরিশোধিত|পরিশোধযোগ্য)"
+    rf"\s*[:#]?\s*(?:{_CELL})?\s*$",
+    re.IGNORECASE,
+)
+_HEADER_WORDS = {
+    "quantity": ("quantity", "qty", "পরিমাণ", "সংখ্যা"),
+    "unit_price": ("unit price", "price", "rate", "দর", "একক মূল্য", "মূল্য"),
+    "amount": ("amount", "total", "মোট", "টাকা"),
+}
+_NAME_WORDS = ("description", "item", "product", "particulars", "বিবরণ", "পণ্যের নাম", "পণ্য", "নাম")
+
+
+def _header_columns(line: str) -> list[str] | None:
+    """Column order if ``line`` is an item-table header, else None.
+
+    Recognises "Description Quantity Unit Price Amount",
+    "Item | Qty | Rate | Amount", "পণ্যের নাম পরিমাণ দর মোট", and a bare
+    "Line Items:" / "পণ্যের তালিকা" block opener (default column order).
+    """
+    low = re.sub(r"[|:\-]", " ", line.lower())
+    low = re.sub(r"\s+", " ", low).strip()
+    if low in ("line items", "items", "item details", "পণ্যের তালিকা", "পণ্য তালিকা"):
+        return ["quantity", "unit_price", "amount"]
+    if not any(w in low for w in _NAME_WORDS):
+        return None
+    found = []
+    for col, words in _HEADER_WORDS.items():
+        positions = [low.find(w) for w in words if w in low]
+        if positions:
+            found.append((min(positions), col))
+    if len(found) < 2:  # a header needs at least two numeric columns
+        return None
+    return [col for _, col in sorted(found)]
 
 
 def extract_line_items(text: str) -> list[dict]:
-    """Parse line items in pipe, OCR-pipe (``↓``/``[``/``1``/``/``), ``qty x
-    price = amount``, plain space-separated, and merged-single-line formats."""
+    """Parse line items with their names, in every common invoice layout:
+
+    - ``Widget A | 2 | 50.00 | 100.00`` (pipe / OCR-mangled separators,
+      also several items merged into one OCR line)
+    - ``Widget A x2 @ 50.00 = 100.00`` and ``Widget A 2 x 50.00 = 100.00``
+    - plain table rows ``Widget A    2    500.00    1000.00`` with or
+      without a serial number, currency symbols, thousand separators,
+      whole-number prices, Bangla names/digits
+    - rows under a detected table header (English/Bangla), where the
+      header fixes which numeric column is qty / price / amount, and
+      name+amount or name+qty+amount rows are accepted
+    - name-only rows with a single amount inside an item block
+
+    The block stops at subtotal/total/tax/discount/shipping summary
+    lines. Missing qty/price stay None — never invented.
+    """
+    text = normalise_bangla_digits(text)
     items = []
     seen = set()
 
     def add(desc, qty, price, amt):
-        desc = re.sub(r"\s+", " ", desc).strip(" ,|:-")
+        desc = re.sub(r"\s+", " ", str(desc)).strip(" ,|:-")
         desc = re.sub(r"(?i)^(usd|eur|gbp|bdt|inr|currency)\s+", "", desc)
-        key = (desc.lower(), qty, price, amt)
+        desc = re.sub(r"^\d{1,3}\s*[.)]\s*", "", desc)
+        low = desc.lower()
         if (
-            desc
-            and qty is not None
-            and amt is not None
-            and desc.lower() not in _ITEM_LABELS
-            and not any(desc.lower().startswith(lbl) for lbl in _ITEM_LABELS)
-            and key not in seen
+            not desc
+            or len(desc) < 2
+            or amt is None
+            or amt < 0
+            or (qty is not None and not 0 < qty <= 100000)
+            or (price is not None and price < 0)
+            or low in _ITEM_LABELS
+            or any(low.startswith(lbl + ":") for lbl in _ITEM_LABELS)
+            or ":" in desc
+            or not re.search(r"[A-Za-z\u0980-\u09FF]", desc)
         ):
-            seen.add(key)
-            items.append({"description": desc, "quantity": qty, "unit_price": price, "amount": amt})
-            return True
+            return False
+        key = (low, qty, price, amt)
+        if key in seen:
+            return False
+        seen.add(key)
+        items.append({"description": desc, "quantity": qty, "unit_price": price, "amount": amt})
+        return True
+
+    def add_nums(desc, nums, columns=None):
+        """Map trailing numeric cells to qty/price/amount by count/header."""
+        if len(nums) >= 3:
+            return add(desc, nums[-3], nums[-2], nums[-1])
+        if len(nums) == 2:
+            if columns and len(columns) == 2:
+                vals = dict(zip(columns, nums, strict=True))
+                return add(desc, vals.get("quantity"), vals.get("unit_price"), vals.get("amount"))
+            # Default reading: qty + amount (unit price not printed).
+            return add(desc, nums[0], None, nums[1])
+        if len(nums) == 1:
+            return add(desc, None, None, nums[0])
         return False
 
-    # Global pipe format — also catches items merged into one OCR line
-    # (rotated scans): "Widget A| 2| 50.00| 100.00 Widget B | 1 | ..."
-    for m in re.finditer(
-        rf"([A-Za-z][A-Za-z0-9 .\-]*?)\s*[|↓]\s*({_DIGIT}[\dOIl]*)\s*[|↓]\s*"
-        rf"({_DIGIT}[\dOIl,]*\.\d{{2}})\s*[|↓]\s*({_DIGIT}[\dOIl,]*\.\d{{2}})",
-        text,
-    ):
-        add(m.group(1), _num(m.group(2)), _num(m.group(3)), _num(m.group(4)))
     sep = r"[|↓\[\]Il!/丨]"
-    for line in text.splitlines():
-        line = re.sub(r"(?<=\d)\s1\s(?=\d)", " | ", line)
-        line = re.sub(r"(?<=[A-Za-z])\s1\s(?=\d)", " | ", line)
-        line = line.strip()
+    columns = None  # numeric column order from the last header row seen
+    in_block = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
         if not line:
             continue
-        parts = [p.strip() for p in re.split(sep, line)]
-        parts = [p for p in parts if p != ""]
-        if len(parts) == 4 and re.search(r"[A-Za-z]", parts[0]):
-            if add(parts[0], _num(parts[1]), _num(parts[2]), _num(parts[3])):
-                continue
-        m = re.match(
-            rf"(?:[-*•]\s*)?(.+?)\s+({_DIGIT}[\dOIl]*(?:\.\d+)?)\s*[x×]\s*"
-            rf"({_DIGIT}[\dOIl,]*\.\d{{2}})\s*=\s*({_DIGIT}[\dOIl,]*\.\d{{2}})\s*$",
-            line,
+        # OCR reads "|" as a standalone "1" ("Widget A 1 2 1 50.00 1
+        # 100.00") — but a lone qty of 1 in a plain table row
+        # ("Widget B 1 100 100") is a quantity, not a separator. Only
+        # convert when the line already has pipes or several such "1"s.
+        if "|" in line or "↓" in line or len(re.findall(r"(?<=\s)1(?=\s\d)", line)) >= 2:
+            line = re.sub(r"(?<=\d)\s1\s(?=\d)", " | ", line)
+            line = re.sub(r"(?<=[A-Za-z])\s1\s(?=\d)", " | ", line)
+        header = _header_columns(line)
+        if header is not None:
+            columns, in_block = header, True
+            continue
+        if _STOP_LINE.match(line):
+            in_block, columns = False, None
+            continue
+        # Several items merged into one OCR line (rotated scans), pipe or
+        # "name x qty @ price = amount" form, kept in document order.
+        merged = list(
+            re.finditer(
+                rf"({_NAME})\s*[|↓]\s*({_QTY})\s*[|↓]\s*({_CELL})\s*[|↓]\s*({_CELL})",
+                line,
+            )
         )
-        if m and re.search(r"[A-Za-z]", m.group(1)):
-            if add(m.group(1), _num(m.group(2)), _num(m.group(3)), _num(m.group(4))):
-                continue
-        # Generic: description, then qty / price / amount separated by any
-        # OCR-mangled separator run ("Widget A | 2 1 50.00 | 100.00").
+        if merged:
+            for m in merged:
+                add(m.group(1), _num(m.group(2)), _num(m.group(3)), _num(m.group(4)))
+            continue
+        merged = list(
+            re.finditer(
+                rf"{_SERIAL}({_NAME})\s*[x×]\s*({_QTY})(?![\d.])\s*@\s*"
+                rf"({_CELL})\s*(?:=|-|—)?\s*({_CELL})\s*[|↓]?\s*$",
+                line,
+                re.IGNORECASE,
+            )
+        )
+        if merged:
+            for m in merged:
+                add(m.group(1), _num(m.group(2)), _num(m.group(3)), _num(m.group(4)))
+            continue
+        # Pipe / spreadsheet row: name, then numeric cells ("-" = absent,
+        # emitted by the spreadsheet pipeline to keep column positions).
+        # Only pipe-parse lines that actually contain a pipe-like mark;
+        # otherwise "তারিখ: 15/12/2026" would split on "/" into a fake item.
+        parts = [p.strip() for p in re.split(sep, line)] if re.search(r"[|↓\[\]丨]", line) else []
+        parts = [p for p in parts if p != ""]
+        if len(parts) >= 2 and re.search(r"[A-Za-z\u0980-\u09FF]", parts[0]):
+            cells = parts[1:]
+            if all(c == "-" or _num(c) is not None for c in cells):
+                nums = [_num(c) for c in cells]
+                if len(nums) >= 3:
+                    if add(parts[0], nums[-3], nums[-2], nums[-1]):
+                        continue
+                elif len(nums) == 2 and columns and len(columns) == 2:
+                    if add_nums(parts[0], nums, columns):
+                        continue
+                elif len(nums) == 2 and nums[0] is not None and nums[1] is not None:
+                    if add(parts[0], nums[0], None, nums[1]):
+                        continue
+                elif len(nums) == 1 and nums[0] is not None and in_block:
+                    if add(parts[0], None, None, nums[0]):
+                        continue
+        # qty x price = amount
         m = re.match(
-            rf"(?:[-*•]\s*)?([A-Za-z][A-Za-z0-9 .\-]*?)[\s|↓\[\]/1Il!]+"
-            rf"({_DIGIT}[\dOIl]*)[\s|↓\[\]/Il!丨]+"
-            rf"({_DIGIT}[\dOIl,]*\.\d{{2}})[\s|↓\[\]/Il!丨]+"
-            rf"({_DIGIT}[\dOIl,]*\.\d{{2}})\s*$",
+            rf"{_SERIAL}({_NAME})\s+({_QTY})\s*[x×]\s*({_CELL})\s*=\s*({_CELL})\s*[|↓]?\s*$",
+            line,
+            re.IGNORECASE,
+        )
+        if m and add(m.group(1), _num(m.group(2)), _num(m.group(3)), _num(m.group(4))):
+            continue
+        # Plain table row: name + trailing numeric columns separated by
+        # spaces/tabs/OCR separator runs. Three columns anywhere; two or
+        # one column only inside a header block (or with a decimal /
+        # currency amount) so ordinary label lines are not swallowed.
+        m = re.match(
+            rf"{_SERIAL}({_NAME})[\s|↓\[\]/Il!丨]+({_CELL})"
+            rf"(?:[\s|↓\[\]/Il!丨]+({_CELL}))?"
+            rf"(?:[\s|↓\[\]/Il!丨]+({_CELL}))?\s*$",
             line,
         )
         if m:
-            add(m.group(1), _num(m.group(2)), _num(m.group(3)), _num(m.group(4)))
+            nums = [_num(g) for g in m.groups()[1:] if g is not None]
+            if all(n is not None for n in nums):
+                if len(nums) == 3:
+                    add(m.group(1), nums[0], nums[1], nums[2])
+                    continue
+                if len(nums) == 2 and (in_block or "." in line or re.search(r"[৳$€£₹]", line)):
+                    if add_nums(m.group(1), nums, columns if in_block else None):
+                        continue
+                if len(nums) == 1 and (in_block or re.search(r"[৳$€£₹]", line)):
+                    if add(m.group(1), None, None, nums[0]):
+                        continue
+        # A non-item section label ("Notes: ...") ends the block.
+        if in_block and re.match(r"^[A-Za-z\u0980-\u09FF][^:]{1,40}:\s*\S", line):
+            in_block, columns = False, None
     return items
 
 
@@ -604,7 +771,14 @@ def extract_invoice(text: str) -> dict:
             "conflict_fields": conflicts,
         }
     result = {k: v["value"] for k, v in fields.items()}
-    result["extra_fields"] = extract_extra_fields(text)
+    # Item rows are line_items, not dynamic fields ("Cleaning Kit K: 10"
+    # from a flattened spreadsheet row must not duplicate as a field).
+    item_names = [i["description"].lower() for i in items]
+    result["extra_fields"] = {
+        k: v
+        for k, v in extract_extra_fields(text).items()
+        if not any(k.lower() == n or k.lower().startswith(n + " ") for n in item_names)
+    }
     # Dynamic schema: only fields this document actually has — present
     # structured fields plus its own extra label/value fields.
     result["fields"] = {
