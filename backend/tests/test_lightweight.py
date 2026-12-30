@@ -43,6 +43,7 @@ def test_list_summary_omits_extracted_text():
 
 
 def test_presets_are_light_by_default():
-    assert processing.PRESET["ocr_concurrency"] == 1  # balanced default
+    assert processing.PRESET["ocr_concurrency"] == 2  # balanced: page-wise parallel, still bounded
+    assert processing._PRESETS["light"]["ocr_concurrency"] == 1
     assert processing.PRESET["bangla_passes"] == 2
     assert processing.PRESET["ocr_max_px"] <= 2000

@@ -299,7 +299,7 @@ def test_llm_timeout_graceful_and_disabled(monkeypatch):
     r = extract_invoice(FREE_FORM)
     assert r["_llm"]["status"] == "unavailable" and r["total"] is None
 
-    monkeypatch.delenv("LLM_FALLBACK", raising=False)
+    monkeypatch.setenv("LLM_MODE", "off")  # explicit off: never calls the model
     llm_local.set_transport(_fake_llm({"total": 220.00}))
     r2 = extract_invoice(FREE_FORM)
-    assert r2["_llm"]["status"] == "disabled" and r2["total"] is None
+    assert r2["_llm"]["status"] == "unavailable:off" and r2["total"] is None

@@ -245,7 +245,7 @@ def test_api_upload_status_result_search_correct(client):
     kw = client.get("/search", params={"q": "Dhaka Traders"}).json()
     assert kw["results"] and kw["mode"] == "keyword"
     sem = client.get("/search", params={"q": "invoice total supplier", "mode": "semantic"}).json()
-    assert sem["mode"] == "semantic_tfidf" and sem["results"]
+    assert sem["mode"] in ("semantic_tfidf", "semantic_embeddings") and sem["results"]
     fixed = client.patch(
         f"/documents/{docs[1]['id']}/correct", json={"field": "customer_name", "value": "Fixed Co"}
     ).json()

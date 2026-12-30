@@ -129,8 +129,16 @@ def test_llm_fallback_mocked_and_null_safe(monkeypatch):
 
 
 def test_llm_fallback_disabled_by_default(monkeypatch):
+    # Auto-detect default: no Ollama reachable -> rules-only, no fake values.
     monkeypatch.delenv("LLM_FALLBACK", raising=False)
+    monkeypatch.delenv("LLM_MODE", raising=False)
+    monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:9")
+    from app import llm_local
+
+    llm_local.set_transport(None)
+    llm_local._status_cache.update(at=0.0, value=None)
     assert extraction.llm_fallback("anything", ["supplier_name"]) == {}
+    llm_local._status_cache.update(at=0.0, value=None)
 
 
 # ------------------------------------------------------------- degraded OCR
