@@ -1,13 +1,24 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 
-// No access key/auth by design: reviewers run this with zero credentials
-// (see SECURITY.md). Security guards are server-side and always on.
-const headers = (extra = {}) => ({ ...extra })
+// No access key/auth by default: reviewers run this with zero credentials
+// (see SECURITY.md). If the operator enabled AUTH_ENABLED=1, the key is
+// asked once and kept in sessionStorage only.
+const headers = (extra = {}) => {
+  const key = sessionStorage.getItem('docintel_api_key')
+  return key ? { ...extra, 'X-API-Key': key } : { ...extra }
+}
 
 async function api(path, options = {}) {
   const res = await fetch('/api' + path, { ...options, headers: headers(options.headers) })
   const data = await res.json().catch(() => ({}))
+  if (res.status === 401) {
+    const key = window.prompt('This deployment requires an API key:')
+    if (key) {
+      sessionStorage.setItem('docintel_api_key', key)
+      return api(path, options)
+    }
+  }
   if (!res.ok) {
     const detail = data.detail || {}
     throw new Error(detail.message || detail || `Request failed (${res.status})`)
@@ -562,7 +573,15 @@ function App() {
            uncertain records are flagged for manual review.
            {health && <> OCR engine: <b>{health.ocr_engine || 'unavailable'}</b>.
            {' '}Articul8 Bivia advisory AI: <b>{health.articul8_enabled ? 'enabled' : 'disabled (no key configured)'}</b>.
-           {' '}Free local LLM fallback: <b>{health.llm_fallback_enabled ? health.llm_model : 'disabled'}</b>.
+           {' '}Local LLM extraction: <b>{health.llm?.active
+             ? `ready (${health.llm.model})`
+             : health.llm?.reason === 'model_not_pulled'
+               ? 'Ollama found, model not pulled — rules-only'
+               : health.llm?.reason === 'off' ? 'off — rules-only'
+               : 'not detected — rules-only (install Ollama for label-less invoices)'}</b>.
+           {' '}Semantic search: <b>{health.semantic_backend === 'embeddings'
+             ? `embeddings (${health.embedding_model})` : 'TF-IDF fallback'}</b>.
+           {' '}Queue: <b>persistent</b>, DB: <b>{health.database || 'sqlite'}</b>.
            {' '}Bangla OCR: <b>{health.bangla_ocr_available
              ? 'ready (Tesseract ben+eng)'
              : health.bangla_ocr?.reason === 'ben_data_missing'
@@ -611,7 +630,7 @@ function App() {
             onKeyDown={e => e.key === 'Enter' && search()} placeholder="invoice, supplier, total…" /></label>
           <label>Mode <select value={mode} onChange={e => setMode(e.target.value)}>
             <option value="keyword">Keyword</option>
-            <option value="semantic">Semantic (TF-IDF)</option>
+            <option value="semantic">Semantic</option>
           </select></label>
           <button onClick={search}>Search</button>
           <label>Status <select value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
@@ -643,12 +662,18 @@ function App() {
 
       {selected && (
         <section className="panel" aria-label="Document detail" ref={detailRef}>
-          <h2>{selected.filename} <Badge status={selected.status} />{' '}
+          <h2>{selected.filename}
+            {(selected.part_total ?? 1) > 1 &&
+              <span className="muted"> (part {selected.part_index}/{selected.part_total})</span>}
+            {' '}<Badge status={selected.status} />{' '}
             <button className="secondary" onClick={() => setSelectedId(null)}>Close</button>
             {selected.manual_review && <> <span className="badge b-review">MANUAL_REVIEW_REQUIRED</span></>}</h2>
           {selected.meta && <p className="muted">
             {selected.meta.method}
             {selected.meta.pages ? ` · ${selected.meta.pages} page(s), ${selected.meta.ocr_pages} OCR` : ''}
+            {selected.meta.failed_pages?.length
+              ? ` · failed pages: ${selected.meta.failed_pages.join(', ')} (Reprocess retries them)` : ''}
+            {selected.meta.split_reason ? ` · split: ${selected.meta.split_reason}` : ''}
             {selected.meta.ocr_pass ? ` · OCR pass: ${selected.meta.ocr_pass} (${selected.meta.ocr_passes_tried} tried)` : ''}
             {selected.meta.sheets ? ` · sheets: ${selected.meta.sheets.join(', ')}` : ''}
           </p>}
@@ -752,8 +777,15 @@ function App() {
                   <input type="checkbox" checked={checked.has(d.id)}
                     onChange={() => toggleChecked(d.id)}
                     aria-label={`Select ${d.filename} for export`} /></td>
-                <td>{d.filename}{d.error && <div className="muted">{d.error}</div>}</td>
-                <td><Badge status={d.status} /></td>
+                <td>{d.filename}
+                  {(d.part_total ?? 1) > 1 &&
+                    <span className="muted"> (part {d.part_index}/{d.part_total})</span>}
+                  {d.error && <div className="muted">{d.error}</div>}</td>
+                <td><Badge status={d.status} />
+                  {d.status === 'processing' && d.meta?.pages_total &&
+                    <div className="muted">pages {d.meta.pages_done ?? 0}/{d.meta.pages_total}
+                      {d.meta.failed_pages?.length
+                        ? ` · failed: ${d.meta.failed_pages.join(',')}` : ''}</div>}</td>
                 <td>{d.result?.invoice_number ?? '—'}</td>
                 <td className="hide">{d.result?.supplier_name ?? '—'}</td>
                 <td>{d.result?.total ?? '—'} {d.result?.currency ?? ''}</td>
