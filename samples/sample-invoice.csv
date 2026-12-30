@@ -1,0 +1,9 @@
+Invoice Number,INV-SMOKE-1
+Invoice Date,2026-12-20
+Supplier,Smoke Traders
+Customer,Test Co
+Currency,USD
+Item A | 2 | 25.00 | 50.00
+Subtotal,50.00
+Tax,5.00
+Total,55.00
