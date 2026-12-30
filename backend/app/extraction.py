@@ -167,16 +167,16 @@ PATTERNS = {
     ],
     "supplier_name": [
         rf"\bsupplier(?:\s*name)?{_LABEL_END}(.+?){_NEXT_LABEL}",
-        rf"\bvendor(?:\s*name)?{_LABEL_END}(.+?){_NEXT_LABEL}",
+        rf"\bvendor(?:\s*name)?\s*[:#]\s*(.+?){_NEXT_LABEL}",  # colon required: "Vendor" can be part of a name
         rf"\bsold\s*by{_LABEL_END}(.+?){_NEXT_LABEL}",
-        rf"\bfrom{_LABEL_END}(.+?){_NEXT_LABEL}",
-        rf"\bseller(?:\s*name)?{_LABEL_END}(.+?){_NEXT_LABEL}",
+        rf"\bfrom\s*[:#]\s*(.+?){_NEXT_LABEL}",
+        rf"\bseller(?:\s*name)?\s*[:#]\s*(.+?){_NEXT_LABEL}",  # "Seller 3 Ltd" is a name, not a label
         rf"(?:সরবরাহকারী|বিক্রেতা)(?:\s*নাম)?{_LABEL_END}(.+?)(?:\n|$)",
     ],
     "customer_name": [
         rf"\bcustomer(?:\s*name)?{_LABEL_END}(.+?){_NEXT_LABEL}",
         rf"\bbill(?:ed)?\s*to{_LABEL_END}(.+?){_NEXT_LABEL}",
-        rf"\bbuyer(?:\s*name)?{_LABEL_END}(.+?){_NEXT_LABEL}",
+        rf"\bbuyer(?:\s*name)?\s*[:#]\s*(.+?){_NEXT_LABEL}",
         rf"\bclient(?:\s*name)?{_LABEL_END}(.+?){_NEXT_LABEL}",
         rf"(?:ক্রেতা|গ্রাহক|প্রাপক)(?:\s*নাম)?{_LABEL_END}(.+?)(?:\n|$)",
     ],
@@ -640,9 +640,10 @@ def extract_extra_fields(text: str, limit: int = 40) -> dict:
 
 
 def llm_fallback(text: str, missing_fields: list[str]) -> dict:
-    """Free local LLM fallback (Ollama), guarded — see ``llm_local.py``.
+    """Free local LLM structured extraction (Ollama), guarded.
 
-    Disabled by default (``LLM_FALLBACK=disabled``), no paid API, no key.
+    Auto-detected when Ollama + model are present (``LLM_MODE=auto``);
+    no paid API, no key.
     Returns only *grounded* values (literally present in the source text);
     ungrounded model output is rejected. Any failure returns {} so missing
     fields remain null (never invented).
@@ -726,7 +727,8 @@ def extract_invoice(text: str) -> dict:
             if re.search(r"\bTk\.?\s*[\d,]", text) or "টাকা" in text:
                 fields["currency"] = _field("BDT", 0.80, "currency_symbol")
     items = extract_line_items(text)
-    # Free local LLM fallback: only for missing / low-confidence fields,
+    # Structured LLM stage (auto-detected local Ollama): only for
+    # missing / low-confidence fields, so clean labelled invoices stay fast;
     # grounded values only, never overwrites a rule-extracted value.
     from . import llm_local
 
@@ -744,7 +746,12 @@ def extract_invoice(text: str) -> dict:
         )
         if fields[k]["value"] is None or fields[k]["confidence"] < 0.9
     ]
-    llm_info = {"status": "disabled" if not llm_local.enabled() else "not_needed"}
+    llm_info = {
+        "status": "not_needed"
+        if llm_local.enabled()
+        else f"unavailable:{llm_local.status()['reason']}",
+        "model": llm_local.model_name(),
+    }
     if llm_local.enabled() and ask:
         outcome = llm_local.query_llm(text, ask)
         filled, rejected, conflicts = [], [], []

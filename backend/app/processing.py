@@ -44,7 +44,7 @@ class ProcessingError(Exception):
 
 # --- Performance mode (lightweight default for office PCs) -----------------
 # light:    2 workers, 1 OCR at a time, 1600px OCR cap, 2 Bangla passes
-# balanced: 3 workers, 1 OCR at a time, 2000px cap, 2 Bangla passes (default)
+# balanced: 3 workers, 2 OCR at a time (page-wise parallel), 2000px cap
 # max:      4 workers, 4 OCR at a time, 2400px cap, 4 Bangla passes (old)
 # OCR is the heavy part (ONNX + OpenCV variants + Tesseract subprocesses);
 # running 4 at once peaked >1.4 GB RSS in profiling, while the ONNX engine
@@ -64,10 +64,10 @@ _PRESETS = {
     },
     "balanced": {
         "workers": 3,
-        "ocr_concurrency": 1,
+        "ocr_concurrency": 2,
         "ocr_max_px": 2000,
         "bangla_passes": 2,
-        "onnx_threads": 2,
+        "onnx_threads": 1,
     },
     "max": {
         "workers": 4,
@@ -632,17 +632,59 @@ def _tesseract_variants(img):
         yield "bangla_tesseract_gray_psm6", gray, 6, scale
 
 
-def _ocr_image_inner(data: bytes) -> tuple[str, dict]:
-    """Multi-pass OCR; returns (best text, metadata incl. chosen pass)."""
+def _ocr_image_inner(data: bytes, progress_cb=None) -> tuple[str, dict]:
+    """OCR an image; multi-frame TIFFs OCR *every* frame (page markers).
+
+    Frames beyond MAX_TIFF_FRAMES are not silently dropped: the metadata
+    flags ``frames_truncated`` so the record goes to manual review.
+    """
     from PIL import Image
 
     try:
         img = Image.open(io.BytesIO(data))
         img.load()
-        if getattr(img, "n_frames", 1) > 1:  # multi-frame TIFF: first frame
-            img.seek(0)
+        frames = getattr(img, "n_frames", 1)
     except Exception as e:
         raise ProcessingError(f"CORRUPTED_IMAGE: {e}") from e
+    if frames <= 1:
+        return _ocr_pil_inner(img)
+    cap_frames = _env_int("MAX_TIFF_FRAMES", 50)
+    texts, failed, passes = [], [], []
+    for i in range(min(frames, cap_frames)):
+        try:
+            img.seek(i)
+            frame = img.copy()
+            text, meta = _ocr_pil_inner(frame)
+            passes.append(meta.get("ocr_pass"))
+        except Exception as e:  # one bad frame must not lose the others
+            log.warning("TIFF frame %d OCR failed: %s", i + 1, e)
+            text, failed = "", failed + [i + 1]
+        texts.append(f"[Page {i + 1}]\n{text.strip()}")
+        if progress_cb:
+            progress_cb(
+                {
+                    "pages_done": i + 1,
+                    "pages_total": frames,
+                    "failed_pages": list(failed),
+                    "stage": "ocr_frames",
+                }
+            )
+    meta = {
+        "ocr_engine": "rapidocr-onnxruntime",
+        "ocr_pass": "multi_frame_tiff",
+        "ocr_passes": passes,
+        "frames": frames,
+        "pages": frames,
+        "pages_done": min(frames, cap_frames),
+        "pages_total": frames,
+        "failed_pages": failed,
+        "frames_truncated": frames > cap_frames,
+    }
+    return "\n".join(texts), meta
+
+
+def _ocr_pil_inner(img) -> tuple[str, dict]:
+    """Multi-pass OCR of one PIL image; (best text, metadata)."""
     if img.mode not in ("L", "RGB"):
         img = img.convert("RGB")
     cap = PRESET["ocr_max_px"]
@@ -742,10 +784,15 @@ def _ocr_image_inner(data: bytes) -> tuple[str, dict]:
     }
 
 
-def _ocr_image(data: bytes) -> tuple[str, dict]:
-    """OCR under the mode's concurrency cap (see PERFORMANCE_MODE)."""
+def _ocr_image(data: bytes, progress_cb=None) -> tuple[str, dict]:
+    """OCR under the mode's concurrency cap (see PERFORMANCE_MODE).
+
+    Multi-frame TIFFs release the semaphore between frames via the inner
+    per-frame calls only when called through process_document_parts; here
+    the whole image is one unit of OCR work.
+    """
     with _ocr_semaphore:
-        return _ocr_image_inner(data)
+        return _ocr_image_inner(data, progress_cb=progress_cb)
 
 
 def ocr_image_bytes(data: bytes) -> str:
@@ -763,8 +810,18 @@ def _sniff(ext: str, data: bytes) -> None:
         )
 
 
-def process_pdf(data: bytes) -> tuple[str, dict]:
-    """Digital text page-by-page; scanned pages go through multi-pass OCR."""
+def process_pdf(data: bytes, progress_cb=None, cached_pages=None, page_cb=None) -> tuple[str, dict]:
+    """Digital text page-by-page; scanned pages OCR in parallel.
+
+    Page OCR concurrency is bounded by PERFORMANCE_MODE (OCR_CONCURRENCY:
+    light 1 / balanced 2 / max 4). ``progress_cb`` receives
+    pages_done/pages_total/failed_pages as pages finish. ``cached_pages``
+    ({page_no: text}) resumes a previous run: cached pages are reused and
+    only missing/failed pages are OCR'd again; ``page_cb(page_no, text)``
+    persists each finished page so a crash/restart can resume.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     import pymupdf
 
     try:
@@ -773,24 +830,74 @@ def process_pdf(data: bytes) -> tuple[str, dict]:
         raise ProcessingError(f"CORRUPTED_PDF: {e}") from e
     if doc.needs_pass:
         raise ProcessingError("ENCRYPTED_PDF: password-protected PDF is not supported")
-    pages_text, ocr_pages, ocr_passes = [], 0, []
-    for page in doc:  # one page at a time: never render a 1000-page PDF at once
+    total_pages = doc.page_count
+    cached_pages = cached_pages or {}
+    pages_text: list[str] = [""] * total_pages
+    ocr_jobs: dict[int, bytes] = {}
+    for i, page in enumerate(doc):  # render sequentially; never all at once in RAM beyond queue
+        if i + 1 in cached_pages:
+            pages_text[i] = cached_pages[i + 1]
+            continue
         text = page.get_text().strip()
         if len(text) < 20:
-            try:
-                pix = page.get_pixmap(dpi=220)
-                ocr_text, meta = _ocr_image(pix.tobytes("png"))
-                if len(ocr_text.strip()) > len(text):
-                    text = ocr_text.strip()
-                ocr_pages += 1
-                ocr_passes.append(meta.get("ocr_pass"))
-            except ProcessingError as e:
-                log.warning("scanned page OCR failed: %s", e)
-        pages_text.append(text)
-    return "\n".join(pages_text), {
-        "pages": len(pages_text),
-        "ocr_pages": ocr_pages,
+            ocr_jobs[i] = page.get_pixmap(dpi=220).tobytes("png")
+            pages_text[i] = text
+        else:
+            pages_text[i] = text
+            if page_cb:
+                page_cb(i + 1, text)
+    failed_pages: list[int] = []
+    ocr_passes: list = []
+    done = total_pages - len(ocr_jobs)
+    if progress_cb:
+        progress_cb(
+            {
+                "pages_done": done,
+                "pages_total": total_pages,
+                "failed_pages": [],
+                "stage": "ocr_pages",
+            }
+        )
+    if ocr_jobs:
+        workers = max(1, min(OCR_CONCURRENCY, len(ocr_jobs)))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pageocr") as pool:
+            futures = {pool.submit(_ocr_image, png): i for i, png in ocr_jobs.items()}
+            for fut in as_completed(futures):
+                i = futures[fut]
+                try:
+                    ocr_text, meta = fut.result()
+                    if len(ocr_text.strip()) > len(pages_text[i]):
+                        pages_text[i] = ocr_text.strip()
+                    ocr_passes.append(meta.get("ocr_pass"))
+                    if not pages_text[i].strip():
+                        failed_pages.append(i + 1)
+                except Exception as e:
+                    log.warning("scanned page %d OCR failed: %s", i + 1, e)
+                    failed_pages.append(i + 1)
+                if page_cb and pages_text[i].strip():
+                    page_cb(i + 1, pages_text[i])
+                done += 1
+                if progress_cb:
+                    progress_cb(
+                        {
+                            "pages_done": done,
+                            "pages_total": total_pages,
+                            "failed_pages": sorted(failed_pages),
+                            "stage": "ocr_pages",
+                        }
+                    )
+    text = "\n".join(
+        f"[Page {i + 1}]\n{t}" if total_pages > 1 else t for i, t in enumerate(pages_text)
+    )
+    return text, {
+        "pages": total_pages,
+        "ocr_pages": len(ocr_jobs),
         "ocr_passes": ocr_passes,
+        "pages_done": total_pages,
+        "pages_total": total_pages,
+        "failed_pages": sorted(failed_pages),
+        "resumed_pages": len(cached_pages),
+        "page_texts": pages_text,
         "method": "pdf",
     }
 
@@ -1056,3 +1163,317 @@ def process_document(filename: str, data: bytes) -> tuple[str, dict]:
         return process_spreadsheet(data, ext)
     text, meta = _ocr_image(data)
     return text, {"method": "ocr_image", **meta}
+
+
+# --- Multi-invoice splitting + spreadsheet registers -----------------------
+# A file may contain several invoices (3-invoice PDF, register CSV/XLSX
+# with one invoice per row, multi-frame TIFF). Each invoice becomes its
+# own document record (part_index/part_total, same source file) so nothing
+# is silently lost and PDF<->Excel cross-check works per invoice.
+
+_INVOICE_NO_RE = re.compile(
+    r"(?im)^[^\n]{0,40}?(?:[il1]nvoice|bill|receipt)\s*(?:no\.?|number|#)\s*[:#]?\s*"
+    r"([A-Za-z0-9][A-Za-z0-9\-/]*)"
+    r"|(?:ইনভয়েস|চালান|বিল)\s*(?:নম্বর|নং|নাম্বার)?\s*[:#]?\s*([A-Za-z0-9][A-Za-z0-9\-/]*)"
+)
+_TOTAL_RE = re.compile(
+    r"(?im)^\s*(?:grand\s*total|total(?:\s*(?:due|amount|payable))?|amount\s*(?:payable|due)|"
+    r"সর্বমোট|মোট(?:\s*টাকা)?|পরিশোধযোগ্য)\s*[:#]?\s*(?:৳|Tk\.?|BDT|\$|USD|€|EUR|£|GBP)?\s*"
+    r"[-+]?\d[\d,]*(?:\.\d{1,2})?"
+)
+_HEADING_RE = re.compile(r"(?i)^\s*(?:tax\s+)?(?:invoice|bill|receipt|ইনভয়েস|চালান|বিল)\s*$")
+
+
+def _invoice_numbers_in(text: str) -> list[str]:
+    out = []
+    for m in _INVOICE_NO_RE.finditer(text or ""):
+        num = (m.group(1) or m.group(2) or "").strip()
+        if num and num.lower() not in ("date", "number", "no"):
+            out.append(num)
+    return out
+
+
+def split_text_into_invoices(text: str) -> list[str]:
+    """Split text holding several invoices into one chunk per invoice.
+
+    Boundary evidence: a *different* invoice number after the current
+    chunk already has a total (or another invoice number). A repeated
+    same number (page header on a multi-page single invoice) never
+    splits. The boundary backs up to an "Invoice" heading / supplier
+    line directly above the new number when present.
+    """
+    lines = (text or "").splitlines()
+    starts: list[int] = []
+    seen_numbers: list[str] = []
+    chunk_has_total = False
+    for i, line in enumerate(lines):
+        nums = _invoice_numbers_in(line)
+        if (
+            nums
+            and seen_numbers
+            and nums[0] not in seen_numbers
+            and (chunk_has_total or len(seen_numbers) >= 1)
+        ):
+            # New invoice starts here; back up over a heading line.
+            start = i
+            j = i - 1
+            while j >= 0 and not lines[j].strip():
+                j -= 1
+            if j >= 0 and _HEADING_RE.match(lines[j].strip()):
+                start = j
+            if start > 0:
+                starts.append(start)
+                seen_numbers = [nums[0]]
+                chunk_has_total = False
+                continue
+        if nums and nums[0] not in seen_numbers:
+            seen_numbers.append(nums[0])
+        if _TOTAL_RE.search(line):
+            chunk_has_total = True
+    if not starts:
+        return [text]
+    chunks, prev = [], 0
+    for start in starts:
+        chunks.append("\n".join(lines[prev:start]).strip())
+        prev = start
+    chunks.append("\n".join(lines[prev:]).strip())
+    return [c for c in chunks if c]
+
+
+_REGISTER_COLUMNS = {
+    "invoice_number": (
+        "invoice number",
+        "invoice no",
+        "invoice #",
+        "invoice",
+        "bill no",
+        "bill number",
+        "receipt no",
+        "ইনভয়েস নম্বর",
+        "চালান নং",
+        "বিল নম্বর",
+    ),
+    "invoice_date": ("invoice date", "date", "bill date", "তারিখ", "ইনভয়েসের তারিখ"),
+    "supplier_name": ("supplier", "supplier name", "vendor", "seller", "সরবরাহকারী", "বিক্রেতা"),
+    "customer_name": (
+        "customer",
+        "customer name",
+        "buyer",
+        "client",
+        "billed to",
+        "ক্রেতা",
+        "গ্রাহক",
+        "প্রাপক",
+    ),
+    "subtotal": ("subtotal", "sub total", "net amount", "উপমোট", "সাবটোটাল"),
+    "tax": ("tax", "vat", "tax amount", "vat amount", "gst", "ভ্যাট", "কর"),
+    "total": (
+        "total",
+        "grand total",
+        "amount payable",
+        "total amount",
+        "amount",
+        "সর্বমোট",
+        "মোট",
+        "মোট টাকা",
+        "পরিশোধযোগ্য",
+    ),
+    "currency": ("currency", "curr", "মুদ্রা"),
+    "due_date": ("due date", "পরিশোধের তারিখ"),
+    "discount": ("discount", "ছাড়"),
+    "shipping_charge": ("shipping", "shipping charge", "delivery charge", "ডেলিভারি চার্জ"),
+}
+_REGISTER_LABELS = {
+    "invoice_number": "Invoice Number",
+    "invoice_date": "Date",
+    "supplier_name": "Supplier",
+    "customer_name": "Customer",
+    "subtotal": "Subtotal",
+    "tax": "Tax",
+    "total": "Total",
+    "currency": "Currency",
+    "due_date": "Due Date",
+    "discount": "Discount",
+    "shipping_charge": "Shipping Charge",
+}
+
+
+def _register_header(cells: list[str]) -> dict[int, str] | None:
+    """Column mapping if the row is a register header (one invoice/row).
+
+    Requires >=3 mapped columns including invoice_number or
+    (date + total), so a single-invoice sheet or an item table
+    (description/qty/price/amount) is never mistaken for a register.
+    """
+    mapping: dict[int, str] = {}
+    for i, cell in enumerate(cells):
+        low = re.sub(r"\s+", " ", cell.lower()).strip(" :#")
+        if not low:
+            continue
+        for field, words in _REGISTER_COLUMNS.items():
+            if field not in mapping.values() and low in words:
+                mapping[i] = field
+                break
+    fields = set(mapping.values())
+    if len(mapping) >= 3 and ("invoice_number" in fields or {"invoice_date", "total"} <= fields):
+        return mapping
+    return None
+
+
+def _sheet_rows(data: bytes, ext: str):
+    import pandas as pd
+
+    try:
+        if ext == ".csv":
+            return {
+                "csv": pd.read_csv(io.BytesIO(data), dtype=str, keep_default_na=False, header=None)
+            }
+        return pd.read_excel(
+            io.BytesIO(data), sheet_name=None, dtype=str, keep_default_na=False, header=None
+        )
+    except Exception as e:
+        raise ProcessingError(f"CORRUPTED_SPREADSHEET: {e}") from e
+
+
+def spreadsheet_parts(data: bytes, ext: str) -> list[dict] | None:
+    """Register sheets -> one part per data row; None if not a register.
+
+    The header row is column metadata, never data (the old bug produced
+    invoice_number="Date"). Values are copied verbatim; empty cells stay
+    absent (null downstream), never invented.
+    """
+    sheets = _sheet_rows(data, ext)
+    parts: list[dict] = []
+    found_register = False
+    for name, df in sheets.items():
+        rows = (
+            [[str(c).strip() for c in row] for row in df.itertuples(index=False, name=None)]
+            if len(df)
+            else []
+        )
+        header_idx, mapping = None, None
+        for i, cells in enumerate(rows[:10]):  # header may sit under a title row
+            mapping = _register_header(cells)
+            if mapping:
+                header_idx = i
+                break
+        if mapping is None:
+            continue
+        found_register = True
+        header_cells = rows[header_idx]
+        for r in range(header_idx + 1, len(rows)):
+            cells = rows[r]
+            if not any(cells):
+                continue
+            first = next((c for c in cells if c), "")
+            if re.match(r"(?i)^(grand\s*)?total|সর্বমোট|মোট$", first) and not (
+                mapping
+                and any(
+                    f == "invoice_number" and idx < len(cells) and cells[idx]
+                    for idx, f in mapping.items()
+                )
+            ):
+                continue  # register footer total row, not an invoice
+            lines = []
+            for idx, field in sorted(mapping.items()):
+                value = cells[idx] if idx < len(cells) else ""
+                if value:
+                    lines.append(f"{_REGISTER_LABELS[field]}: {value}")
+            for idx, cell in enumerate(cells):  # unmapped columns keep their header
+                if idx not in mapping and cell and idx < len(header_cells) and header_cells[idx]:
+                    lines.append(f"{header_cells[idx]}: {cell}")
+            if lines:
+                parts.append(
+                    {
+                        "text": "\n".join(lines),
+                        "meta": {
+                            "method": "spreadsheet_register",
+                            "sheet": name,
+                            "register_row": r + 1,
+                            "sheets": [name],
+                        },
+                    }
+                )
+    return parts if found_register and parts else None
+
+
+def process_document_parts(
+    filename: str, data: bytes, progress_cb=None, cached_pages=None, page_cb=None
+) -> list[dict]:
+    """Process a file into one part per invoice it contains.
+
+    Returns [{text, meta}, ...]; single-invoice files return one part.
+    Multi-invoice PDFs/images split on repeated invoice-number/total
+    blocks; register spreadsheets split per row; multi-frame TIFFs OCR
+    all frames then split the same way.
+    """
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in SUPPORTED:
+        raise ProcessingError(f"UNSUPPORTED_TYPE: {ext or filename}")
+    if not data:
+        raise ProcessingError("EMPTY_FILE")
+    security_scan(filename, data)
+    if ext in (".xlsx", ".xls", ".csv"):
+        parts = spreadsheet_parts(data, ext)
+        if parts:
+            for i, part in enumerate(parts):
+                part["meta"].update(
+                    part_index=i + 1, part_total=len(parts), split_reason="register_row"
+                )
+            return parts
+        text, meta = process_spreadsheet(data, ext)
+        return [{"text": text, "meta": {**meta, "part_index": 1, "part_total": 1}}]
+    if ext == ".pdf":
+        text, meta = process_pdf(
+            data, progress_cb=progress_cb, cached_pages=cached_pages, page_cb=page_cb
+        )
+        page_texts = meta.pop("page_texts", None)
+        # Page-aware split first: group consecutive pages per invoice so a
+        # multi-page single invoice stays one record.
+        chunks = _split_pages(page_texts) if page_texts else split_text_into_invoices(text)
+        return _parts_from_chunks(chunks, meta, "multi_invoice_pdf")
+    text, meta = _ocr_image(data, progress_cb=progress_cb)
+    chunks = split_text_into_invoices(text)
+    parts = _parts_from_chunks(chunks, meta, "multi_invoice_image")
+    if len(parts) == 1 and len(_TOTAL_RE.findall(text)) >= 2 and not _invoice_numbers_in(text):
+        parts[0]["meta"]["possible_multi_invoice"] = True
+    return parts
+
+
+def _split_pages(page_texts: list[str]) -> list[str]:
+    """Group PDF pages into invoices; a page whose invoice number differs
+    from the current group's starts a new invoice. Continuation pages
+    (no number, or the same number repeated) stay with their invoice."""
+    groups: list[list[str]] = []
+    group_number: str | None = None
+    for text in page_texts:
+        nums = _invoice_numbers_in(text)
+        # A page may itself hold several invoices.
+        chunks = split_text_into_invoices(text)
+        if len(chunks) > 1:
+            for chunk in chunks:
+                groups.append([chunk])
+                group_number = (_invoice_numbers_in(chunk) or [group_number])[0]
+            continue
+        if nums and group_number and nums[0] != group_number and groups:
+            groups.append([text])
+            group_number = nums[0]
+        elif groups and (not nums or nums[0] == group_number or group_number is None):
+            groups[-1].append(text)
+            if nums:
+                group_number = nums[0]
+        else:
+            groups.append([text])
+            group_number = nums[0] if nums else None
+    return ["\n".join(g) for g in groups if any(t.strip() for t in g)] or [""]
+
+
+def _parts_from_chunks(chunks: list[str], meta: dict, reason: str) -> list[dict]:
+    parts = []
+    for i, chunk in enumerate(chunks):
+        m = dict(meta)
+        m.update(part_index=i + 1, part_total=len(chunks))
+        if len(chunks) > 1:
+            m["split_reason"] = reason
+        parts.append({"text": chunk, "meta": m})
+    return parts

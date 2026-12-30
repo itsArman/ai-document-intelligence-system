@@ -1,11 +1,13 @@
 """AI-Powered Document Intelligence System — FastAPI backend.
 
-Background processing via FastAPI BackgroundTasks + job status in DB (polling).
-Scale-up path documented in README/docs_architecture.md: Redis/BullMQ or
-Celery workers, PostgreSQL, vector DB, object storage.
+Background processing via a persistent DB job queue (jobs survive a
+restart; Redis/RQ + PostgreSQL are optional scale-out profiles, see
+README/docs_architecture.md). One file may yield several document
+records (multi-invoice PDF, register spreadsheet row, TIFF frames).
 
-Security guard layer (see SECURITY.md): NO access key/auth by design —
-reviewers clone and run with zero credentials. Guards that are always on:
+Security guard layer (see SECURITY.md): NO access key/auth by default —
+reviewers clone and run with zero credentials (optional AUTH_ENABLED=1
+adds an API key for real deployments). Guards that are always on:
 host-header validation, strict security headers/CSP, CORS allow-list,
 per-IP rate limit, request-size/method limits, upload quarantine
 (zip-bomb/macro/active-PDF/image-bomb), CSV formula escaping, audit log
@@ -20,10 +22,12 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -31,7 +35,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import db, llm_local
+from . import db, embeddings, llm_local
 from .ai_decision import run_ai_decisions
 from .articul8_client import get_client as get_articul8_client
 from .extraction import extract_invoice
@@ -45,7 +49,7 @@ from .processing import (
     ocr_available,
     ocr_engine_name,
     performance_info,
-    process_document,
+    process_document_parts,
 )
 from .security import RedactingFilter, apply_security_headers, client_ip, csv_safe_row, host_allowed
 from .validation import cross_verify, needs_review, validate
@@ -58,7 +62,7 @@ log = logging.getLogger("docintel.api")
 for _handler in logging.getLogger().handlers:
     _handler.addFilter(RedactingFilter([os.getenv("ARTICUL8_API_KEY", "")]))
 
-MAX_UPLOAD_BYTES = int(float(os.getenv("MAX_UPLOAD_MB", "25")) * 1024 * 1024)
+MAX_UPLOAD_BYTES = int(float(os.getenv("MAX_UPLOAD_MB", "200")) * 1024 * 1024)
 MAX_FILES = int(os.getenv("MAX_FILES_PER_UPLOAD", "2000"))
 RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MINUTE", "1200"))
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", os.path.join(os.path.dirname(__file__), "..", "uploads"))
@@ -79,9 +83,20 @@ TRUST_PROXY = os.getenv("TRUST_PROXY", "") == "1"
 REQUEST_TIMEOUT_SECONDS = float(os.getenv("REQUEST_TIMEOUT_SECONDS", "300"))
 MAX_JSON_BYTES = int(os.getenv("MAX_JSON_KB", "1024")) * 1024
 
+AUTH_ENABLED = os.getenv("AUTH_ENABLED", "0") == "1"
+AUTH_API_KEY = os.getenv("AUTH_API_KEY", "")
+
+
+@asynccontextmanager
+async def _lifespan(_app):
+    start_workers()  # defined below; resolved at startup time
+    yield
+
+
 app = FastAPI(
+    lifespan=_lifespan,
     title="Document Intelligence API",
-    version="1.1.0",
+    version="2.0.0",
     description="Upload invoices (PDF/JPG/PNG/TIFF/XLSX/XLS/CSV), extract "
     "structured fields, validate, search and correct. Missing "
     "fields are null, never invented; uncertain records are "
@@ -89,7 +104,10 @@ app = FastAPI(
     openapi_tags=[
         {"name": "health", "description": "Liveness and readiness"},
         {"name": "documents", "description": "Upload, status, results, correction, export"},
-        {"name": "search", "description": "Keyword and semantic (TF-IDF) search"},
+        {
+            "name": "search",
+            "description": "Keyword and semantic search (embeddings when available, TF-IDF fallback labelled as such)",
+        },
     ],
 )
 app.add_middleware(
@@ -97,7 +115,7 @@ app.add_middleware(
     allow_origins=CORS_ORIGINS,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "DELETE"],
-    allow_headers=["Content-Type", "X-Request-Id"],
+    allow_headers=["Content-Type", "X-Request-Id", "X-API-Key", "Authorization"],
     expose_headers=["X-Request-Id"],
     max_age=600,
 )
@@ -126,6 +144,19 @@ async def guard(request: Request, call_next):
         return _guard_error(400, "BAD_HOST", "host header not allowed", request_id)
     if request.method not in _ALLOWED_METHODS:
         return _guard_error(405, "METHOD_NOT_ALLOWED", "method not allowed", request_id)
+    if (
+        AUTH_ENABLED
+        and request.url.path not in ("/health", "/ready")
+        and request.method != "OPTIONS"
+    ):
+        import hmac
+
+        provided = request.headers.get("x-api-key") or (
+            request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        )
+        if not AUTH_API_KEY or not hmac.compare_digest(provided, AUTH_API_KEY):
+            db.record_audit("auth_failed", client_ip(request, TRUST_PROXY), request.url.path)
+            return _guard_error(401, "UNAUTHORIZED", "valid API key required", request_id)
     length = request.headers.get("content-length")
     if length and length.isdigit():
         size = int(length)
@@ -203,70 +234,149 @@ def _stored_path(doc_id: str, filename: str) -> str:
     return os.path.join(UPLOAD_DIR, doc_id + os.path.splitext(filename)[1].lower())
 
 
+def _finalise_part(doc_id: str, text: str, meta: dict, digest: str) -> None:
+    """Extract -> validate -> cross-verify -> advisory AI -> store one part."""
+    result = extract_invoice(text)
+    errors = validate(result, db.invoice_numbers(exclude_id=doc_id))
+    number = result.get("invoice_number")
+    if number:  # PDF-PDF / PDF-Excel cross-verification, same invoice no.
+        for other in db.documents_by_invoice(number, exclude_id=doc_id):
+            if other.get("result"):
+                errors += cross_verify(other["result"], result)
+    if meta.get("frames_truncated"):
+        errors.append(
+            {
+                "code": "FRAMES_TRUNCATED",
+                "field": None,
+                "message": "TIFF frames beyond cap were not OCR'd",
+            }
+        )
+    if meta.get("possible_multi_invoice"):
+        errors.append(
+            {
+                "code": "POSSIBLE_MULTI_INVOICE",
+                "field": None,
+                "message": "multiple totals but no invoice numbers; check original",
+            }
+        )
+    if meta.get("failed_pages"):
+        errors.append(
+            {
+                "code": "PAGES_FAILED",
+                "field": None,
+                "message": f"pages {meta['failed_pages']} produced no text; "
+                "reprocess to retry failed pages",
+            }
+        )
+    rule_review = needs_review(result, errors)
+    ai_decision = run_ai_decisions(get_articul8_client(), result, errors, meta, text, rule_review)
+    manual = rule_review or ai_decision["manual_review_raised"]
+    routing = ai_decision.get("routing") or {}
+    db.record_event(
+        doc_id,
+        "ai_decision",
+        json.dumps(
+            {
+                "status": ai_decision["status"],
+                "routing": routing.get("value"),
+                "probability": routing.get("probability"),
+                "abstain": routing.get("abstain"),
+                "agreement": routing.get("agreement"),
+                "document_type": (ai_decision.get("document_type") or {}).get("value"),
+                "manual_review_raised": ai_decision["manual_review_raised"],
+            }
+        ),
+    )
+    log.info(
+        "job completed doc=%s manual_review=%s errors=%d ai_status=%s",
+        doc_id,
+        manual,
+        len(errors),
+        ai_decision["status"],
+    )
+    # Real embeddings for semantic search when the optional model is
+    # present; failure here must never fail the completed document.
+    try:
+        vec = embeddings.embed([text[:4000] + " " + json.dumps(result.get("fields") or {})])
+        if vec:
+            db.set_embedding(doc_id, vec[0])
+    except Exception:
+        log.exception("embedding failed doc=%s (document still completes)", doc_id)
+    db.update_document(
+        doc_id,
+        status="completed",
+        extracted_text=text,
+        result_json=json.dumps(result),
+        validation_errors=json.dumps(errors),
+        manual_review=int(manual),
+        processing_meta=json.dumps(meta),
+        ai_decision_json=json.dumps(ai_decision),
+        content_hash=digest,
+        error=None,
+    )
+
+
 def run_job(doc_id: str, filename: str, data: bytes | None = None) -> None:
-    """Background job: process -> extract -> validate -> cross-verify -> store."""
-    if db.get_document(doc_id) is None:
+    """Background job: process into invoice parts -> finalise each part.
+
+    Extra parts become sibling document records (parent_id = this doc)
+    sharing the stored original file. Page progress + per-page cache are
+    persisted so large scanned PDFs show progress and resume on retry.
+    """
+    doc = db.get_document(doc_id)
+    if doc is None:
         return  # deleted (clear-all) while queued — never recreate it
     db.update_document(doc_id, status="processing")
     try:
+        source_id = doc.get("parent_id") or doc_id
         if data is None:  # batch uploads stream to disk; read one file at a time
-            with open(_stored_path(doc_id, filename), "rb") as fh:
-                data = fh.read()
-        text, meta = process_document(filename, data)
+            try:
+                with open(_stored_path(source_id, filename), "rb") as fh:
+                    data = fh.read()
+            except FileNotFoundError:
+                db.update_document(
+                    doc_id,
+                    status="failed",
+                    error="ORIGINAL_GONE: original file no longer available",
+                )
+                return
         digest = hashlib.sha256(data).hexdigest()
-        meta["content_sha256"] = digest
+
+        def progress(partial: dict) -> None:
+            current = db.get_document(doc_id)
+            meta = {**(current.get("meta") or {}), **partial, "method": "pdf"}
+            db.update_document(doc_id, processing_meta=json.dumps(meta))
+
+        parts = process_document_parts(
+            filename,
+            data,
+            progress_cb=progress,
+            cached_pages=db.cached_pages(doc_id) or None,
+            page_cb=lambda page, text: db.save_page_text(doc_id, page, text),
+        )
         dupes = db.documents_by_hash(digest, exclude_id=doc_id)
-        if dupes:
-            meta["duplicate_content_of"] = [d["id"] for d in dupes]
-        result = extract_invoice(text)
-        errors = validate(result, db.invoice_numbers(exclude_id=doc_id))
-        number = result.get("invoice_number")
-        if number:  # PDF-PDF / PDF-Excel cross-verification, same invoice no.
-            for other in db.documents_by_invoice(number, exclude_id=doc_id):
-                if other.get("result"):
-                    errors += cross_verify(other["result"], result)
-        # Deterministic rules decide first; Articul8 Bivia is an advisory
-        # second opinion that can only raise manual review, never clear it.
-        rule_review = needs_review(result, errors)
-        ai_decision = run_ai_decisions(
-            get_articul8_client(), result, errors, meta, text, rule_review
-        )
-        manual = rule_review or ai_decision["manual_review_raised"]
-        db.update_document(
-            doc_id,
-            status="completed",
-            extracted_text=text,
-            result_json=json.dumps(result),
-            validation_errors=json.dumps(errors),
-            manual_review=int(manual),
-            processing_meta=json.dumps(meta),
-            ai_decision_json=json.dumps(ai_decision),
-            content_hash=digest,
-            error=None,
-        )
-        routing = ai_decision.get("routing") or {}
-        db.record_event(
-            doc_id,
-            "ai_decision",
-            json.dumps(
-                {
-                    "status": ai_decision["status"],
-                    "routing": routing.get("value"),
-                    "probability": routing.get("probability"),
-                    "abstain": routing.get("abstain"),
-                    "agreement": routing.get("agreement"),
-                    "document_type": (ai_decision.get("document_type") or {}).get("value"),
-                    "manual_review_raised": ai_decision["manual_review_raised"],
-                }
-            ),
-        )
-        log.info(
-            "job completed doc=%s manual_review=%s errors=%d ai_status=%s",
-            doc_id,
-            manual,
-            len(errors),
-            ai_decision["status"],
-        )
+        # Create sibling part records first, finalise them, and the
+        # parent last: parent status=completed then means every part
+        # of the file is done (pollers never see a half-split file).
+        child_ids = {}
+        for i in range(1, len(parts)):
+            child_ids[i] = db.create_document(
+                filename,
+                doc.get("size_bytes") or len(data),
+                parent_id=doc_id,
+                part_index=i + 1,
+                part_total=len(parts),
+            )
+        db.update_document(doc_id, part_index=1, part_total=len(parts))
+        for i in [*range(1, len(parts)), 0]:
+            part = parts[i]
+            meta = {**part["meta"], "content_sha256": digest}
+            if dupes and i == 0:
+                meta["duplicate_content_of"] = [d["id"] for d in dupes]
+            target = doc_id if i == 0 else child_ids[i]
+            if i:
+                db.update_document(target, status="processing")
+            _finalise_part(target, part["text"], meta, digest)
     except QuarantineError as e:
         db.update_document(doc_id, status="quarantined", error=str(e), manual_review=1)
         db.record_audit("quarantined", None, f"doc={doc_id} {str(e).split(':')[0]}")
@@ -281,6 +391,78 @@ def run_job(doc_id: str, filename: str, data: bytes | None = None) -> None:
         )
 
 
+# --- Persistent job queue workers -------------------------------------------
+# Jobs are claimed from the DB table, so queued/processing work survives a
+# restart (recover_jobs on startup). Redis/RQ is the optional scale-out
+# profile; semantics (claim -> run -> finish) are identical.
+_worker_stop = threading.Event()
+
+
+def _worker_loop(name: str) -> None:
+    while not _worker_stop.is_set():
+        job = None
+        try:
+            job = db.claim_job(name)
+        except Exception:
+            log.exception("job claim failed")
+        if not job:
+            _worker_stop.wait(0.5)
+            continue
+        doc = db.get_document(job["document_id"])
+        if doc is None:
+            db.finish_job(job["id"], ok=False, error="document deleted")
+            continue
+        try:
+            run_job(doc["id"], doc["filename"])
+            db.finish_job(job["id"], ok=True)
+        except Exception as e:  # run_job handles its own errors; belt & braces
+            db.finish_job(job["id"], ok=False, error=type(e).__name__)
+
+
+_workers_started = False
+
+
+def start_workers() -> None:
+    global _workers_started
+    if _workers_started:
+        return
+    _workers_started = True
+    recovered = db.recover_jobs()
+    if recovered:
+        log.info("job queue: recovered %d job(s) after restart", recovered)
+    for i in range(WORKER_CONCURRENCY):
+        threading.Thread(
+            target=_worker_loop,
+            args=(f"worker-{i + 1}",),
+            daemon=True,
+            name=f"docjob-{i + 1}",
+        ).start()
+
+
+# Start at import too: TestClient without a context manager never fires
+# startup, and queued jobs must still run. Daemon threads, DB-claimed.
+if os.getenv("DISABLE_WORKERS", "") != "1":
+    start_workers()
+
+
+def enqueue(doc_id: str) -> None:
+    """Queue a job: persistent DB table by default; Redis/RQ when
+    QUEUE_BACKEND=rq (optional scale-out profile), DB fallback on error."""
+    if os.getenv("QUEUE_BACKEND", "db").lower() == "rq":
+        try:
+            from redis import Redis
+            from rq import Queue
+
+            conn = Redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379/0"))
+            Queue("docintel", connection=conn).enqueue(
+                "app.rq_worker.run_job_by_id", doc_id, job_timeout=3600
+            )
+            return
+        except Exception:
+            log.exception("RQ enqueue failed; falling back to DB queue")
+    db.enqueue_job(doc_id)
+
+
 @app.get("/health", tags=["health"], summary="Liveness + OCR engine")
 def health():
     articul8 = get_articul8_client()
@@ -293,8 +475,14 @@ def health():
         "articul8_enabled": articul8.active,
         "articul8_configured": articul8.configured,
         "articul8_circuit": articul8.circuit_state(),
+        "llm": llm_local.status(),
         "llm_fallback_enabled": llm_local.enabled(),
         "llm_model": llm_local.model_name() if llm_local.enabled() else None,
+        "auth_enabled": AUTH_ENABLED,
+        "database": "postgresql" if db.is_postgres() else "sqlite",
+        "job_queue": db.job_stats(),
+        "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
+        **embeddings.status(),
         "bangla_ocr_available": bangla_ocr_available(),
         "bangla_ocr": bangla_ocr_status(),
         "worker_concurrency": WORKER_CONCURRENCY,
@@ -380,7 +568,7 @@ async def upload(background: BackgroundTasks, files: list[UploadFile] = File(...
         created, key=lambda c: c.get("_ext") in (".jpg", ".jpeg", ".png", ".tiff", ".tif")
     ):
         if item["status"] == "queued":
-            _executor.submit(run_job, item["id"], item["filename"])
+            enqueue(item["id"])
     for item in created:
         item.pop("_ext", None)
     return {"documents": created, "count": len(created)}
@@ -423,11 +611,20 @@ def status(doc_id: str):
     d = db.get_document(doc_id)
     if not d:
         raise _error(404, "NOT_FOUND", "document not found")
+    meta = d.get("meta") or {}
     return {
         "id": d["id"],
         "status": d["status"],
         "manual_review": d["manual_review"],
         "error": d["error"],
+        "part_index": d.get("part_index"),
+        "part_total": d.get("part_total"),
+        "parent_id": d.get("parent_id"),
+        "progress": {
+            "pages_done": meta.get("pages_done"),
+            "pages_total": meta.get("pages_total"),
+            "failed_pages": meta.get("failed_pages") or [],
+        },
     }
 
 
@@ -467,9 +664,10 @@ def original(doc_id: str):
         raise _error(404, "NOT_FOUND", "document not found")
     # Path is built from the server-generated id + sanitised extension only;
     # no user-controlled path segment reaches the filesystem.
-    path = _stored_path(doc_id, d["filename"])
+    source_id = d.get("parent_id") or doc_id  # parts share the source file
+    path = _stored_path(source_id, d["filename"])
     if not os.path.exists(path):
-        legacy = os.path.join(UPLOAD_DIR, doc_id + "_" + d["filename"])
+        legacy = os.path.join(UPLOAD_DIR, source_id + "_" + d["filename"])
         path = legacy if os.path.exists(legacy) else path
     if not os.path.exists(path):
         raise _error(410, "ORIGINAL_GONE", "original file no longer available")
@@ -642,20 +840,27 @@ def reprocess(doc_id: str, background: BackgroundTasks):
     d = db.get_document(doc_id)
     if not d:
         raise _error(404, "NOT_FOUND", "document not found")
-    path = _stored_path(doc_id, d["filename"])
+    source_id = d.get("parent_id") or doc_id
+    path = _stored_path(source_id, d["filename"])
     if not os.path.exists(path):  # legacy MVP naming fallback
-        legacy = os.path.join(UPLOAD_DIR, doc_id + "_" + d["filename"])
+        legacy = os.path.join(UPLOAD_DIR, source_id + "_" + d["filename"])
         path = legacy if os.path.exists(legacy) else path
     if not os.path.exists(path):
         raise _error(410, "ORIGINAL_GONE", "original file no longer available")
     db.update_document(doc_id, status="queued", error=None)
-    _executor.submit(run_job, doc_id, d["filename"])
+    enqueue(doc_id)
     return {"id": doc_id, "status": "queued"}
 
 
 def _remove_originals(rows: list[dict]) -> int:
     removed = 0
+    deleting = {r["id"] for r in rows}
     for r in rows:
+        if r.get("parent_id"):
+            continue  # part record: original belongs to the parent record
+        remaining = [d for d in db.siblings(r["id"]) if d["id"] not in deleting]
+        if remaining:
+            continue  # other parts still need the shared original
         for path in (
             _stored_path(r["id"], r["filename"]),
             os.path.join(UPLOAD_DIR, r["id"] + "_" + r["filename"]),
@@ -737,6 +942,9 @@ def _export_row(d: dict, dynamic_names: list[str] | None = None) -> dict:
     row = {
         "document_id": d["id"],
         "filename": d["filename"],
+        "part_index": d.get("part_index") or 1,
+        "part_total": d.get("part_total") or 1,
+        "parent_document_id": d.get("parent_id") or "",
         "status": d["status"],
         "manual_review": d["manual_review"],
         "error": d.get("error"),
@@ -842,7 +1050,7 @@ def export(
 @app.get(
     "/search",
     tags=["search"],
-    summary="Keyword or semantic (TF-IDF) search over completed documents",
+    summary="Keyword or semantic search (embeddings if available, else TF-IDF labelled)",
 )
 def search(
     q: str = Query(..., min_length=1, max_length=200),
@@ -850,6 +1058,24 @@ def search(
 ):
     docs = [d for d in db.list_documents(limit=5000) if d["status"] == "completed"]
     if mode == "semantic" and docs:
+        query_vec = embeddings.embed([q])
+        stored = db.embeddings() if query_vec else {}
+        if query_vec and stored:
+            ranked = sorted(
+                (
+                    (d, embeddings.cosine(query_vec[0], stored[d["id"]]))
+                    for d in docs
+                    if d["id"] in stored
+                ),
+                key=lambda x: -x[1],
+            )
+            return {
+                "mode": "semantic_embeddings",
+                "embedding_model": embeddings.model_name(),
+                "results": [
+                    {"document": d, "score": round(float(s), 4)} for d, s in ranked if s > 0
+                ],
+            }
         from sklearn.feature_extraction.text import TfidfVectorizer
         from sklearn.metrics.pairwise import cosine_similarity
 
@@ -862,6 +1088,7 @@ def search(
             ranked = sorted(zip(docs, sims, strict=True), key=lambda x: -x[1])
             return {
                 "mode": "semantic_tfidf",
+                "note": "TF-IDF lexical fallback; install fastembed for real embeddings",
                 "results": [
                     {"document": d, "score": round(float(s), 4)} for d, s in ranked if s > 0
                 ],

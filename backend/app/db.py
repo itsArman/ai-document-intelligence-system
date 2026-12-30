@@ -1,9 +1,12 @@
-"""SQLite storage with indexes, processing history and correction audit.
+"""Storage: SQLite by default, PostgreSQL via DATABASE_URL (optional).
 
-Schema is PostgreSQL-ready: plain types, JSON stored as TEXT, no SQLite-only
-functions in queries. ``init_db`` is idempotent and applies the small
-in-place migration (invoice_number column) for databases created by earlier
-versions — see README "Database" section.
+SQLite (WAL) is the zero-hassle default. Set
+``DATABASE_URL=postgresql://user:pass@host/db`` plus the optional
+``psycopg[binary]`` package (backend/requirements-optional.txt) to run on
+PostgreSQL instead; the same schema/queries are used (``?`` placeholders
+are translated). Also holds the persistent job queue (jobs survive a
+restart), per-page OCR cache (large-PDF resume), and document embeddings
+for semantic search. ``init_db`` is idempotent and migrates in place.
 """
 
 import json
@@ -14,7 +17,48 @@ import uuid
 from datetime import UTC, datetime
 
 DB_PATH = os.getenv("DATABASE_PATH", os.path.join(os.path.dirname(__file__), "..", "data.db"))
-_lock = threading.Lock()
+DATABASE_URL = os.getenv("DATABASE_URL", "")
+_lock = threading.RLock()  # reentrant: tests may hold it to pause workers
+
+
+def is_postgres() -> bool:
+    return DATABASE_URL.startswith(("postgresql://", "postgres://"))
+
+
+class _PgConn:
+    """Minimal psycopg wrapper exposing the sqlite3 bits this module uses:
+    execute/executemany with ``?`` placeholders, context-manager commit."""
+
+    def __init__(self, url: str):
+        import psycopg
+        from psycopg.rows import dict_row
+
+        self._c = psycopg.connect(url, row_factory=dict_row)
+
+    def execute(self, sql, params=()):
+        return self._c.execute(sql.replace("?", "%s"), tuple(params))
+
+    def executemany(self, sql, seq):
+        cur = self._c.cursor()
+        cur.executemany(sql.replace("?", "%s"), [tuple(x) for x in seq])
+        return cur
+
+    def executescript(self, script):
+        for stmt in script.split(";"):
+            if stmt.strip():
+                self._c.execute(stmt)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, *exc):
+        if exc_type:
+            self._c.rollback()
+        else:
+            self._c.commit()
+        self._c.close()
+        return False
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -36,6 +80,15 @@ CREATE TABLE IF NOT EXISTS audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL, ip TEXT,
   detail TEXT, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
+CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY, document_id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'process',
+  status TEXT NOT NULL DEFAULT 'queued',  -- queued|processing|done|failed
+  attempts INTEGER NOT NULL DEFAULT 0, worker TEXT, error TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, created_at);
+CREATE TABLE IF NOT EXISTS page_cache (
+  document_id TEXT NOT NULL, page INTEGER NOT NULL, text TEXT NOT NULL,
+  created_at TEXT NOT NULL, PRIMARY KEY(document_id, page));
 """
 
 
@@ -43,7 +96,9 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def conn() -> sqlite3.Connection:
+def conn():
+    if is_postgres():
+        return _PgConn(DATABASE_URL)
     c = sqlite3.connect(DB_PATH, timeout=30)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA journal_mode=WAL")
@@ -51,27 +106,54 @@ def conn() -> sqlite3.Connection:
     return c
 
 
+def _columns(c, table: str) -> set:
+    if is_postgres():
+        return {
+            r["column_name"]
+            for r in c.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_name=?",
+                (table,),
+            )
+        }
+    return {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+
+
 def init_db() -> None:
     """Create tables/indexes if needed; migrate older databases in place."""
-    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    if not is_postgres():
+        os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    schema = SCHEMA
+    if is_postgres():  # AUTOINCREMENT is SQLite spelling
+        schema = schema.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
     with _lock, conn() as c:
-        c.executescript(SCHEMA)
-        cols = {r[1] for r in c.execute("PRAGMA table_info(documents)")}
+        c.executescript(schema)
+        cols = _columns(c, "documents")
         if "invoice_number" not in cols:  # migration from the first MVP schema
             c.execute("ALTER TABLE documents ADD COLUMN invoice_number TEXT")
             for row in c.execute(
                 "SELECT id, result_json FROM documents WHERE result_json IS NOT NULL"
             ):
                 try:
-                    number = json.loads(row[1]).get("invoice_number")
+                    number = json.loads(row["result_json"]).get("invoice_number")
                 except Exception:
                     number = None
                 if number:
-                    c.execute("UPDATE documents SET invoice_number=? WHERE id=?", (number, row[0]))
+                    c.execute(
+                        "UPDATE documents SET invoice_number=? WHERE id=?", (number, row["id"])
+                    )
         if "ai_decision_json" not in cols:  # migration: Articul8 advisory layer
             c.execute("ALTER TABLE documents ADD COLUMN ai_decision_json TEXT")
         if "content_hash" not in cols:  # migration: duplicate-content guard
             c.execute("ALTER TABLE documents ADD COLUMN content_hash TEXT")
+        # migration: multi-invoice parts + semantic-search embedding
+        for col, ddl in (
+            ("parent_id", "ALTER TABLE documents ADD COLUMN parent_id TEXT"),
+            ("part_index", "ALTER TABLE documents ADD COLUMN part_index INTEGER DEFAULT 1"),
+            ("part_total", "ALTER TABLE documents ADD COLUMN part_total INTEGER DEFAULT 1"),
+            ("embedding_json", "ALTER TABLE documents ADD COLUMN embedding_json TEXT"),
+        ):
+            if col not in cols:
+                c.execute(ddl)
         c.execute("CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(content_hash)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_documents_invoice ON documents(invoice_number)")
 
@@ -83,13 +165,29 @@ def _history(c, doc_id: str, event: str, detail: str | None = None) -> None:
     )
 
 
-def create_document(filename: str, size: int) -> str:
+def create_document(
+    filename: str,
+    size: int,
+    parent_id: str | None = None,
+    part_index: int = 1,
+    part_total: int = 1,
+) -> str:
     doc_id, now = str(uuid.uuid4()), _now()
     with _lock, conn() as c:
         c.execute(
-            "INSERT INTO documents(id,filename,file_type,size_bytes,created_at,"
-            "updated_at) VALUES(?,?,?,?,?,?)",
-            (doc_id, filename, os.path.splitext(filename)[1].lower(), size, now, now),
+            "INSERT INTO documents(id,filename,file_type,size_bytes,parent_id,"
+            "part_index,part_total,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                doc_id,
+                filename,
+                os.path.splitext(filename)[1].lower(),
+                size,
+                parent_id,
+                part_index,
+                part_total,
+                now,
+                now,
+            ),
         )
         _history(c, doc_id, "queued")
     return doc_id
@@ -116,6 +214,10 @@ def update_document(doc_id: str, **kw) -> None:
         "processing_meta",
         "ai_decision_json",
         "content_hash",
+        "parent_id",
+        "part_index",
+        "part_total",
+        "embedding_json",
     }
     kw = {k: v for k, v in kw.items() if k in allowed}
     kw["updated_at"] = _now()
@@ -179,7 +281,8 @@ def list_documents(
         "*"
         if not summary
         else (
-            "id, filename, status, size_bytes, content_hash, result_json, "
+            "id, filename, status, size_bytes, content_hash, parent_id, part_index, "
+            "part_total, result_json, "
             "validation_errors, manual_review, error, processing_meta, created_at, updated_at"
         )
     )
@@ -199,11 +302,11 @@ def count_documents(status: str | None = None, manual_review: bool | None = None
     if manual_review is not None:
         where.append("manual_review=?")
         params.append(int(manual_review))
-    sql = "SELECT COUNT(*) FROM documents"
+    sql = "SELECT COUNT(*) AS n FROM documents"
     if where:
         sql += " WHERE " + " AND ".join(where)
     with conn() as c:
-        return c.execute(sql, params).fetchone()[0]
+        return c.execute(sql, params).fetchone()["n"]
 
 
 def stats() -> dict:
@@ -215,10 +318,13 @@ def stats() -> dict:
     """
     with conn() as c:
         by_status = {
-            r[0]: r[1] for r in c.execute("SELECT status, COUNT(*) FROM documents GROUP BY status")
+            r["status"]: r["n"]
+            for r in c.execute("SELECT status, COUNT(*) AS n FROM documents GROUP BY status")
         }
-        review = c.execute("SELECT COUNT(*) FROM documents WHERE manual_review=1").fetchone()[0]
-        total = c.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+        review = c.execute("SELECT COUNT(*) AS n FROM documents WHERE manual_review=1").fetchone()[
+            "n"
+        ]
+        total = c.execute("SELECT COUNT(*) AS n FROM documents").fetchone()["n"]
         ai_rows = c.execute(
             "SELECT ai_decision_json FROM documents WHERE ai_decision_json IS NOT NULL"
         ).fetchall()
@@ -230,7 +336,8 @@ def stats() -> dict:
         "manual_review_raised": 0,
         "ai_agreement_rate": None,
     }
-    for (raw,) in ai_rows:
+    for row in ai_rows:
+        raw = row["ai_decision_json"]
         try:
             d = json.loads(raw)
         except Exception:
@@ -293,6 +400,7 @@ def _row(r) -> dict:
     ):
         d[dst] = json.loads(d.pop(src)) if d.get(src) else None
     d["manual_review"] = bool(d["manual_review"])
+    d["has_embedding"] = bool(d.pop("embedding_json", None))
     return d
 
 
@@ -311,6 +419,8 @@ def iter_documents(page: int = 500):
 def delete_document(doc_id: str) -> None:
     with _lock, conn() as c:
         c.execute("DELETE FROM processing_history WHERE document_id=?", (doc_id,))
+        c.execute("DELETE FROM jobs WHERE document_id=?", (doc_id,))
+        c.execute("DELETE FROM page_cache WHERE document_id=?", (doc_id,))
         c.execute("DELETE FROM documents WHERE id=?", (doc_id,))
 
 
@@ -325,18 +435,25 @@ def delete_documents(ids: list[str]) -> list[dict]:
             chunk = ids[i : i + 500]
             marks = ",".join("?" * len(chunk))
             c.execute(f"DELETE FROM processing_history WHERE document_id IN ({marks})", chunk)
+            c.execute(f"DELETE FROM jobs WHERE document_id IN ({marks})", chunk)
+            c.execute(f"DELETE FROM page_cache WHERE document_id IN ({marks})", chunk)
             c.execute(f"DELETE FROM documents WHERE id IN ({marks})", chunk)
-    return [{"id": d["id"], "filename": d["filename"]} for d in deleted]
+    return [
+        {"id": d["id"], "filename": d["filename"], "parent_id": d.get("parent_id")} for d in deleted
+    ]
 
 
 def delete_all_documents() -> list[dict]:
     """Clear every record (documents + history); return deleted rows."""
     with conn() as c:
         rows = [
-            {"id": r[0], "filename": r[1]} for r in c.execute("SELECT id, filename FROM documents")
+            {"id": r["id"], "filename": r["filename"], "parent_id": r["parent_id"]}
+            for r in c.execute("SELECT id, filename, parent_id FROM documents")
         ]
     with _lock, conn() as c:
         c.execute("DELETE FROM processing_history")
+        c.execute("DELETE FROM jobs")
+        c.execute("DELETE FROM page_cache")
         c.execute("DELETE FROM documents")
     return rows
 
@@ -361,7 +478,8 @@ def dynamic_field_names(ids: list[str] | None = None) -> list[str]:
                     " AND result_json IS NOT NULL",
                     chunk,
                 ).fetchall()
-    for (raw,) in rows:
+    for row in rows:
+        raw = row["result_json"]
         try:
             names.update((json.loads(raw).get("extra_fields") or {}).keys())
         except Exception:
@@ -395,3 +513,156 @@ def documents_by_hash(content_hash: str, exclude_id: str | None = None) -> list[
             (content_hash, exclude_id or ""),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+# --- Persistent job queue ---------------------------------------------------
+# Jobs live in the DB, not only in a thread pool: a restart recovers
+# queued/processing jobs instead of losing them. Redis/RQ is an optional
+# scale-out profile (docker-compose --profile scale); this table is the
+# zero-hassle default with the same claim/finish semantics.
+
+
+def enqueue_job(doc_id: str, kind: str = "process") -> str:
+    job_id, now = str(uuid.uuid4()), _now()
+    with _lock, conn() as c:
+        c.execute(
+            "INSERT INTO jobs(id,document_id,kind,created_at,updated_at) VALUES(?,?,?,?,?)",
+            (job_id, doc_id, kind, now, now),
+        )
+    return job_id
+
+
+def claim_job(worker: str, document_id: str | None = None) -> dict | None:
+    """Atomically claim the oldest queued job (single-process workers).
+    ``document_id`` scopes the claim (tests / targeted retry)."""
+    with _lock, conn() as c:
+        if document_id:
+            row = c.execute(
+                "SELECT * FROM jobs WHERE status='queued' AND document_id=? "
+                "ORDER BY created_at LIMIT 1",
+                (document_id,),
+            ).fetchone()
+        else:
+            # Fast formats first: PDFs/spreadsheets must not wait behind
+            # slow OCR image jobs in the queue.
+            row = c.execute(
+                "SELECT j.* FROM jobs j JOIN documents d ON d.id=j.document_id "
+                "WHERE j.status='queued' ORDER BY "
+                "CASE WHEN d.file_type IN ('.jpg','.jpeg','.png','.tiff','.tif') "
+                "THEN 1 ELSE 0 END, j.created_at LIMIT 1"
+            ).fetchone()
+        if not row:
+            return None
+        job = dict(row)
+        cur = c.execute(
+            "UPDATE jobs SET status='processing', worker=?, attempts=attempts+1, "
+            "updated_at=? WHERE id=? AND status='queued'",
+            (worker, _now(), job["id"]),
+        )
+        if not cur.rowcount:
+            return None
+        job["status"] = "processing"
+        return job
+
+
+def finish_job(job_id: str, ok: bool, error: str | None = None) -> None:
+    with _lock, conn() as c:
+        c.execute(
+            "UPDATE jobs SET status=?, error=?, updated_at=? WHERE id=?",
+            ("done" if ok else "failed", (error or "")[:500] or None, _now(), job_id),
+        )
+
+
+def recover_jobs() -> int:
+    """Startup recovery: processing jobs (crashed/restarted) go back to
+    queued; documents left queued/processing without a live job get one.
+    Returns how many jobs were recovered/created."""
+    recovered = 0
+    with _lock, conn() as c:
+        cur = c.execute(
+            "UPDATE jobs SET status='queued', worker=NULL, updated_at=? WHERE status='processing'",
+            (_now(),),
+        )
+        recovered += cur.rowcount or 0
+        orphans = c.execute(
+            "SELECT d.id FROM documents d WHERE d.status IN ('queued','processing') "
+            "AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.document_id=d.id "
+            "AND j.status IN ('queued','processing'))"
+        ).fetchall()
+        for row in orphans:
+            c.execute(
+                "INSERT INTO jobs(id,document_id,kind,created_at,updated_at) VALUES(?,?,?,?,?)",
+                (str(uuid.uuid4()), row["id"], "process", _now(), _now()),
+            )
+            recovered += 1
+    return recovered
+
+
+def job_stats() -> dict:
+    with conn() as c:
+        return {
+            r["status"]: r["n"]
+            for r in c.execute("SELECT status, COUNT(*) AS n FROM jobs GROUP BY status")
+        }
+
+
+# --- Per-page OCR cache (large scanned PDF resume/retry) --------------------
+
+
+def save_page_text(doc_id: str, page: int, text: str) -> None:
+    with _lock, conn() as c:
+        if is_postgres():
+            c.execute(
+                "INSERT INTO page_cache(document_id,page,text,created_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(document_id,page) DO UPDATE SET text=EXCLUDED.text",
+                (doc_id, page, text, _now()),
+            )
+        else:
+            c.execute(
+                "INSERT OR REPLACE INTO page_cache(document_id,page,text,created_at) "
+                "VALUES(?,?,?,?)",
+                (doc_id, page, text, _now()),
+            )
+
+
+def cached_pages(doc_id: str) -> dict[int, str]:
+    with conn() as c:
+        return {
+            r["page"]: r["text"]
+            for r in c.execute("SELECT page, text FROM page_cache WHERE document_id=?", (doc_id,))
+        }
+
+
+def clear_page_cache(doc_id: str) -> None:
+    with _lock, conn() as c:
+        c.execute("DELETE FROM page_cache WHERE document_id=?", (doc_id,))
+
+
+# --- Embeddings (semantic search) -------------------------------------------
+
+
+def set_embedding(doc_id: str, vector: list[float]) -> None:
+    update_document(doc_id, embedding_json=json.dumps([round(float(x), 6) for x in vector]))
+
+
+def embeddings() -> dict[str, list[float]]:
+    with conn() as c:
+        out = {}
+        for r in c.execute(
+            "SELECT id, embedding_json FROM documents WHERE embedding_json IS NOT NULL"
+        ):
+            try:
+                out[r["id"]] = json.loads(r["embedding_json"])
+            except Exception:
+                continue
+        return out
+
+
+def siblings(parent_id: str) -> list[dict]:
+    """All parts sharing one source file (parent_id = first part's id)."""
+    with conn() as c:
+        rows = c.execute(
+            "SELECT * FROM documents WHERE id=? OR parent_id=? ORDER BY part_index",
+            (parent_id, parent_id),
+        ).fetchall()
+    return [_row(r) for r in rows]

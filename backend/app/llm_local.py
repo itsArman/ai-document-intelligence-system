@@ -1,4 +1,12 @@
-"""Free local LLM extraction fallback via Ollama (optional, guarded).
+"""Free local LLM structured extraction via Ollama (first-class stage).
+
+Auto-detected: when a local Ollama server is reachable and the model is
+pulled, structured LLM extraction runs as a normal pipeline stage for
+fields the rules left missing/low-confidence (label-less invoices).
+When Ollama/model is absent the system runs rules-only and says so in
+/health and the dashboard — it never fakes LLM output. ``LLM_MODE=off``
+disables; ``LLM_MODE=ollama`` forces attempts; default ``auto``.
+Legacy ``LLM_FALLBACK=ollama|disabled`` is still honoured.
 
 Rules first, LLM second: the deterministic regex layer extracts what it
 can; a small local model (default ``qwen2.5:1.5b``, ~1 GB, CPU-only, no
@@ -17,11 +25,11 @@ Anti-hallucination guardrails (the point of this module):
 - Accepted values carry ``source="llm_local"`` and lower confidence
   (0.60) in ``_field_meta``, visible in API/UI, and still pass through
   the normal validation math afterwards.
-- Disabled by default; timeout/unavailable degrades gracefully and the
-  system works exactly as before without it.
+- Timeout/unavailable degrades gracefully to rules-only.
 
 Configuration (environment):
-- ``LLM_FALLBACK=ollama`` enables (default ``disabled``).
+- ``LLM_MODE=auto`` (default) auto-detects local Ollama + model;
+  ``off`` disables, ``ollama`` forces. Legacy ``LLM_FALLBACK`` honoured.
 - ``OLLAMA_HOST`` (default ``http://127.0.0.1:11434``; legacy
   ``OLLAMA_URL`` also accepted), ``OLLAMA_MODEL`` (default
   ``qwen2.5:1.5b``), ``LLM_TIMEOUT_SECONDS`` (default 60, CPU inference).
@@ -59,8 +67,71 @@ def set_transport(fn) -> None:
     _transport = fn
 
 
+def mode() -> str:
+    """auto (default) | off | ollama. Legacy LLM_FALLBACK honoured."""
+    m = os.getenv("LLM_MODE", "").strip().lower()
+    if m in ("auto", "off", "ollama"):
+        return m
+    legacy = os.getenv("LLM_FALLBACK", "").strip().lower()
+    if legacy == "ollama":
+        return "ollama"
+    if legacy == "disabled":
+        return "off"
+    return "auto"
+
+
+_status_cache: dict = {"at": 0.0, "value": None}
+
+
+def status(force: bool = False) -> dict:
+    """Ollama reachability + model presence, cached ~30s (health-safe:
+    a 1.5s probe at most, never blocks the pipeline for long)."""
+    now = time.monotonic()
+    cache_key = (mode(), _host(), model_name())
+    if (
+        not force
+        and _status_cache.get("key") == cache_key
+        and _status_cache["value"]
+        and now - _status_cache["at"] < 30
+    ):
+        return _status_cache["value"]
+    result = {
+        "mode": mode(),
+        "model": model_name(),
+        "reachable": False,
+        "model_present": False,
+        "active": False,
+        "reason": "off" if mode() == "off" else "ollama_not_reachable",
+    }
+    if mode() != "off":
+        try:
+            req = urllib.request.Request(_host() + "/api/tags", method="GET")
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                tags = json.loads(resp.read().decode() or "{}")
+            names = [m.get("name", "") for m in tags.get("models", [])]
+            result["reachable"] = True
+            result["model_present"] = any(
+                n == model_name() or n.split(":")[0] == model_name().split(":")[0] for n in names
+            )
+            result["active"] = result["model_present"] or mode() == "ollama"
+            result["reason"] = (
+                "ready"
+                if result["model_present"]
+                else "model_not_pulled"
+                if mode() == "auto"
+                else "forced_model_missing"
+            )
+        except Exception:
+            pass
+    _status_cache.update(at=now, value=result, key=cache_key)
+    return result
+
+
 def enabled() -> bool:
-    return os.getenv("LLM_FALLBACK", "disabled").strip().lower() == "ollama"
+    """True when LLM extraction will actually run (auto-detected)."""
+    if _transport is not None:  # tests inject a transport
+        return mode() != "off"
+    return bool(status()["active"])
 
 
 def model_name() -> str:
@@ -106,7 +177,12 @@ def query_llm(text: str, fields: list[str]) -> dict:
     must run them through :func:`ground_value`.
     """
     if not enabled() or not fields:
-        return {"status": "disabled" if not enabled() else "not_needed", "values": {}}
+        reason = status()["reason"] if mode() != "off" else "off"
+        return {
+            "status": "not_needed" if fields == [] else f"unavailable:{reason}",
+            "values": {},
+            "model": model_name(),
+        }
     payload = {
         "model": model_name(),
         "prompt": build_prompt(text, fields),
