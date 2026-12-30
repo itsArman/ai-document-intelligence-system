@@ -1,0 +1,147 @@
+{
+  "dataset": "synthetic feature summaries generated from synthetic invoices (NOT real documents)",
+  "verification_route": "live via Muse Articul8 connector helper (vault credential); project code itself calls the same API only when candidate sets ARTICUL8_API_KEY env \u2014 key is not in the repo",
+  "api": "POST https://api.articul8.ai/bivia/choice (choice decision only, not a general LLM)",
+  "questions": "exact question builders from backend/app/ai_decision.py; compact feature summaries only, no raw text/names/amounts",
+  "scenarios": [
+    {
+      "scenario": "clean_invoice_routing",
+      "kind": "routing",
+      "choices": [
+        "AUTO_APPROVE",
+        "MANUAL_REVIEW",
+        "REJECT_DOCUMENT"
+      ],
+      "rule_expected": "AUTO_APPROVE",
+      "value": "AUTO_APPROVE",
+      "probability": 0.9921363885833661,
+      "distribution": {
+        "AUTO_APPROVE": 0.9921363885833661,
+        "MANUAL_REVIEW": 0.0040546346559233865,
+        "REJECT_DOCUMENT": 0.0038089767607106533
+      },
+      "status": "answered",
+      "abstain": false,
+      "agreement_with_rules": true,
+      "api_latency_ms": 54.5,
+      "model": "dec-1",
+      "wall_latency_ms_incl_helper_startup": 1671.2
+    },
+    {
+      "scenario": "total_mismatch_routing",
+      "kind": "routing",
+      "choices": [
+        "AUTO_APPROVE",
+        "MANUAL_REVIEW",
+        "REJECT_DOCUMENT"
+      ],
+      "rule_expected": "MANUAL_REVIEW",
+      "value": "MANUAL_REVIEW",
+      "probability": 0.9898307636315468,
+      "distribution": {
+        "AUTO_APPROVE": 0.0026117852274002086,
+        "MANUAL_REVIEW": 0.9898307636315468,
+        "REJECT_DOCUMENT": 0.007557451141052963
+      },
+      "status": "answered",
+      "abstain": false,
+      "agreement_with_rules": true,
+      "api_latency_ms": 53.7,
+      "model": "dec-1",
+      "wall_latency_ms_incl_helper_startup": 665.1
+    },
+    {
+      "scenario": "missing_fields_routing",
+      "kind": "routing",
+      "choices": [
+        "AUTO_APPROVE",
+        "MANUAL_REVIEW",
+        "REJECT_DOCUMENT"
+      ],
+      "rule_expected": "MANUAL_REVIEW",
+      "value": "MANUAL_REVIEW",
+      "probability": 0.9726219898357016,
+      "distribution": {
+        "AUTO_APPROVE": 0.004504133393376532,
+        "MANUAL_REVIEW": 0.9726219898357016,
+        "REJECT_DOCUMENT": 0.0228738767709219
+      },
+      "status": "answered",
+      "abstain": false,
+      "agreement_with_rules": true,
+      "api_latency_ms": 52.8,
+      "model": "dec-1",
+      "wall_latency_ms_incl_helper_startup": 892.4
+    },
+    {
+      "scenario": "duplicate_invoice_routing",
+      "kind": "routing",
+      "choices": [
+        "AUTO_APPROVE",
+        "MANUAL_REVIEW",
+        "REJECT_DOCUMENT"
+      ],
+      "rule_expected": "MANUAL_REVIEW",
+      "value": "MANUAL_REVIEW",
+      "probability": 0.9835327252660734,
+      "distribution": {
+        "AUTO_APPROVE": 0.002437933883575875,
+        "MANUAL_REVIEW": 0.9835327252660734,
+        "REJECT_DOCUMENT": 0.014029340850350772
+      },
+      "status": "answered",
+      "abstain": false,
+      "agreement_with_rules": true,
+      "api_latency_ms": 51.2,
+      "model": "dec-1",
+      "wall_latency_ms_incl_helper_startup": 1191.3
+    },
+    {
+      "scenario": "receipt_like_document_type",
+      "kind": "document_type",
+      "choices": [
+        "INVOICE",
+        "RECEIPT",
+        "OTHER",
+        "UNCERTAIN"
+      ],
+      "rule_expected": null,
+      "value": "RECEIPT",
+      "probability": 0.9653346056856377,
+      "distribution": {
+        "INVOICE": 0.020034880567574437,
+        "RECEIPT": 0.9653346056856377,
+        "OTHER": 0.008890424359656852,
+        "UNCERTAIN": 0.005740089387131084
+      },
+      "status": "answered",
+      "abstain": false,
+      "agreement_with_rules": null,
+      "api_latency_ms": 53.4,
+      "model": "dec-1",
+      "wall_latency_ms_incl_helper_startup": 844.2
+    },
+    {
+      "scenario": "ambiguous_total_candidates",
+      "kind": "total_candidate",
+      "choices": [
+        "CANDIDATE_A",
+        "CANDIDATE_B"
+      ],
+      "rule_expected": "CANDIDATE_A",
+      "value": "CANDIDATE_A",
+      "probability": 0.995929862284104,
+      "distribution": {
+        "CANDIDATE_A": 0.995929862284104,
+        "CANDIDATE_B": 0.004070137715896128
+      },
+      "status": "answered",
+      "abstain": false,
+      "agreement_with_rules": true,
+      "api_latency_ms": 1858.8,
+      "model": "dec-1",
+      "wall_latency_ms_incl_helper_startup": 2321.7
+    }
+  ],
+  "latency_note": "api_latency_ms is the API-reported latency; wall latency includes connector-helper process startup"
+}

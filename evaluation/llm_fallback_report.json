@@ -1,0 +1,473 @@
+{
+  "dataset": "synthetic free-form/paragraph invoices (NOT real documents)",
+  "model": "qwen2.5:1.5b",
+  "llm_statuses": [
+    "not_needed",
+    "ok"
+  ],
+  "rules_only": {
+    "field_accuracy": 0.3542,
+    "avg_latency_seconds": 0.009,
+    "cases": [
+      {
+        "case": "paragraph_usd",
+        "fields_correct": "2/8",
+        "per_field": {
+          "invoice_number": false,
+          "invoice_date": true,
+          "supplier_name": false,
+          "customer_name": false,
+          "subtotal": false,
+          "tax": false,
+          "total": false,
+          "currency": true
+        },
+        "extracted": {
+          "invoice_number": null,
+          "invoice_date": "2026-12-15",
+          "supplier_name": null,
+          "customer_name": null,
+          "subtotal": null,
+          "tax": null,
+          "total": null,
+          "currency": "USD"
+        },
+        "llm": {
+          "status": "disabled"
+        },
+        "latency_seconds": 0.053
+      },
+      {
+        "case": "paragraph_bdt",
+        "fields_correct": "1/8",
+        "per_field": {
+          "invoice_number": false,
+          "invoice_date": false,
+          "supplier_name": false,
+          "customer_name": false,
+          "subtotal": false,
+          "tax": false,
+          "total": false,
+          "currency": true
+        },
+        "extracted": {
+          "invoice_number": null,
+          "invoice_date": null,
+          "supplier_name": null,
+          "customer_name": null,
+          "subtotal": null,
+          "tax": null,
+          "total": null,
+          "currency": "BDT"
+        },
+        "llm": {
+          "status": "disabled"
+        },
+        "latency_seconds": 0.001
+      },
+      {
+        "case": "email_style",
+        "fields_correct": "1/8",
+        "per_field": {
+          "invoice_number": false,
+          "invoice_date": false,
+          "supplier_name": false,
+          "customer_name": false,
+          "subtotal": false,
+          "tax": false,
+          "total": false,
+          "currency": true
+        },
+        "extracted": {
+          "invoice_number": null,
+          "invoice_date": null,
+          "supplier_name": null,
+          "customer_name": null,
+          "subtotal": null,
+          "tax": null,
+          "total": null,
+          "currency": "EUR"
+        },
+        "llm": {
+          "status": "disabled"
+        },
+        "latency_seconds": 0.0
+      },
+      {
+        "case": "minimal_note",
+        "fields_correct": "2/8",
+        "per_field": {
+          "invoice_number": false,
+          "invoice_date": false,
+          "supplier_name": false,
+          "customer_name": false,
+          "subtotal": false,
+          "tax": true,
+          "total": false,
+          "currency": true
+        },
+        "extracted": {
+          "invoice_number": null,
+          "invoice_date": null,
+          "supplier_name": null,
+          "customer_name": null,
+          "subtotal": null,
+          "tax": 5.25,
+          "total": null,
+          "currency": "GBP"
+        },
+        "llm": {
+          "status": "disabled"
+        },
+        "latency_seconds": 0.0
+      },
+      {
+        "case": "labelled_control",
+        "fields_correct": "8/8",
+        "per_field": {
+          "invoice_number": true,
+          "invoice_date": true,
+          "supplier_name": true,
+          "customer_name": true,
+          "subtotal": true,
+          "tax": true,
+          "total": true,
+          "currency": true
+        },
+        "extracted": {
+          "invoice_number": "INV-CTL-1",
+          "invoice_date": "2026-12-10",
+          "supplier_name": "Barisal Foods Ltd",
+          "customer_name": "Hotel Sea Palace",
+          "subtotal": 300.0,
+          "tax": 30.0,
+          "total": 330.0,
+          "currency": "USD"
+        },
+        "llm": {
+          "status": "disabled"
+        },
+        "latency_seconds": 0.0
+      },
+      {
+        "case": "missing_total_honesty",
+        "fields_correct": "3/8",
+        "per_field": {
+          "invoice_number": false,
+          "invoice_date": false,
+          "supplier_name": false,
+          "customer_name": false,
+          "subtotal": false,
+          "tax": true,
+          "total": true,
+          "currency": true
+        },
+        "extracted": {
+          "invoice_number": null,
+          "invoice_date": null,
+          "supplier_name": null,
+          "customer_name": null,
+          "subtotal": null,
+          "tax": null,
+          "total": null,
+          "currency": "USD"
+        },
+        "llm": {
+          "status": "disabled"
+        },
+        "latency_seconds": 0.0
+      }
+    ]
+  },
+  "rules_plus_local_llm": {
+    "field_accuracy": 0.9583,
+    "avg_latency_seconds": 12.028,
+    "cases": [
+      {
+        "case": "paragraph_usd",
+        "fields_correct": "8/8",
+        "per_field": {
+          "invoice_number": true,
+          "invoice_date": true,
+          "supplier_name": true,
+          "customer_name": true,
+          "subtotal": true,
+          "tax": true,
+          "total": true,
+          "currency": true
+        },
+        "extracted": {
+          "invoice_number": "INV-FF-1",
+          "invoice_date": "2026-12-15",
+          "supplier_name": "Dhaka Traders Ltd",
+          "customer_name": "Care Home Services",
+          "subtotal": 200.0,
+          "tax": 20.0,
+          "total": 220.0,
+          "currency": "USD"
+        },
+        "llm": {
+          "status": "ok",
+          "model": "qwen2.5:1.5b",
+          "latency_ms": 38244.7,
+          "asked_fields": [
+            "invoice_number",
+            "invoice_date",
+            "supplier_name",
+            "customer_name",
+            "subtotal",
+            "tax",
+            "total",
+            "currency"
+          ],
+          "filled_fields": [
+            "invoice_number",
+            "supplier_name",
+            "customer_name",
+            "subtotal",
+            "tax",
+            "total"
+          ],
+          "rejected_ungrounded_fields": [],
+          "conflict_fields": []
+        },
+        "latency_seconds": 38.246
+      },
+      {
+        "case": "paragraph_bdt",
+        "fields_correct": "7/8",
+        "per_field": {
+          "invoice_number": true,
+          "invoice_date": true,
+          "supplier_name": true,
+          "customer_name": true,
+          "subtotal": false,
+          "tax": true,
+          "total": true,
+          "currency": true
+        },
+        "extracted": {
+          "invoice_number": "CP-2026-88",
+          "invoice_date": "2026-12-20",
+          "supplier_name": "Chattogram Packaging",
+          "customer_name": "Rahim Stores",
+          "subtotal": 17250.0,
+          "tax": 2250.0,
+          "total": 17250.0,
+          "currency": "BDT"
+        },
+        "llm": {
+          "status": "ok",
+          "model": "qwen2.5:1.5b",
+          "latency_ms": 9329.3,
+          "asked_fields": [
+            "invoice_number",
+            "invoice_date",
+            "supplier_name",
+            "customer_name",
+            "subtotal",
+            "tax",
+            "total"
+          ],
+          "filled_fields": [
+            "invoice_number",
+            "invoice_date",
+            "supplier_name",
+            "customer_name",
+            "subtotal",
+            "tax",
+            "total"
+          ],
+          "rejected_ungrounded_fields": [],
+          "conflict_fields": []
+        },
+        "latency_seconds": 9.33
+      },
+      {
+        "case": "email_style",
+        "fields_correct": "8/8",
+        "per_field": {
+          "invoice_number": true,
+          "invoice_date": true,
+          "supplier_name": true,
+          "customer_name": true,
+          "subtotal": true,
+          "tax": true,
+          "total": true,
+          "currency": true
+        },
+        "extracted": {
+          "invoice_number": "SAS-1042",
+          "invoice_date": "2026-12-05",
+          "supplier_name": "Sylhet Agro Supplies",
+          "customer_name": "Green Mart",
+          "subtotal": 500.0,
+          "tax": 50.5,
+          "total": 550.5,
+          "currency": "EUR"
+        },
+        "llm": {
+          "status": "ok",
+          "model": "qwen2.5:1.5b",
+          "latency_ms": 9294.3,
+          "asked_fields": [
+            "invoice_number",
+            "invoice_date",
+            "supplier_name",
+            "customer_name",
+            "subtotal",
+            "tax",
+            "total",
+            "currency"
+          ],
+          "filled_fields": [
+            "invoice_number",
+            "invoice_date",
+            "supplier_name",
+            "customer_name",
+            "subtotal",
+            "tax",
+            "total"
+          ],
+          "rejected_ungrounded_fields": [],
+          "conflict_fields": []
+        },
+        "latency_seconds": 9.295
+      },
+      {
+        "case": "minimal_note",
+        "fields_correct": "7/8",
+        "per_field": {
+          "invoice_number": true,
+          "invoice_date": true,
+          "supplier_name": true,
+          "customer_name": true,
+          "subtotal": false,
+          "tax": true,
+          "total": true,
+          "currency": true
+        },
+        "extracted": {
+          "invoice_number": "KP-31",
+          "invoice_date": "2026-12-01",
+          "supplier_name": "Khulna Print House",
+          "customer_name": "City Pharmacy",
+          "subtotal": null,
+          "tax": 5.25,
+          "total": 75.25,
+          "currency": "GBP"
+        },
+        "llm": {
+          "status": "ok",
+          "model": "qwen2.5:1.5b",
+          "latency_ms": 7598.0,
+          "asked_fields": [
+            "invoice_number",
+            "invoice_date",
+            "supplier_name",
+            "customer_name",
+            "subtotal",
+            "total",
+            "currency"
+          ],
+          "filled_fields": [
+            "invoice_number",
+            "invoice_date",
+            "supplier_name",
+            "customer_name",
+            "total"
+          ],
+          "rejected_ungrounded_fields": [],
+          "conflict_fields": []
+        },
+        "latency_seconds": 7.599
+      },
+      {
+        "case": "labelled_control",
+        "fields_correct": "8/8",
+        "per_field": {
+          "invoice_number": true,
+          "invoice_date": true,
+          "supplier_name": true,
+          "customer_name": true,
+          "subtotal": true,
+          "tax": true,
+          "total": true,
+          "currency": true
+        },
+        "extracted": {
+          "invoice_number": "INV-CTL-1",
+          "invoice_date": "2026-12-10",
+          "supplier_name": "Barisal Foods Ltd",
+          "customer_name": "Hotel Sea Palace",
+          "subtotal": 300.0,
+          "tax": 30.0,
+          "total": 330.0,
+          "currency": "USD"
+        },
+        "llm": {
+          "status": "not_needed"
+        },
+        "latency_seconds": 0.0
+      },
+      {
+        "case": "missing_total_honesty",
+        "fields_correct": "8/8",
+        "per_field": {
+          "invoice_number": true,
+          "invoice_date": true,
+          "supplier_name": true,
+          "customer_name": true,
+          "subtotal": true,
+          "tax": true,
+          "total": true,
+          "currency": true
+        },
+        "extracted": {
+          "invoice_number": "RT-900",
+          "invoice_date": "2026-11-28",
+          "supplier_name": "Rajshahi Textiles",
+          "customer_name": "Fashion Corner",
+          "subtotal": 900.0,
+          "tax": null,
+          "total": null,
+          "currency": "USD"
+        },
+        "llm": {
+          "status": "ok",
+          "model": "qwen2.5:1.5b",
+          "latency_ms": 7697.1,
+          "asked_fields": [
+            "invoice_number",
+            "invoice_date",
+            "supplier_name",
+            "customer_name",
+            "subtotal",
+            "tax",
+            "total",
+            "currency"
+          ],
+          "filled_fields": [
+            "invoice_number",
+            "invoice_date",
+            "supplier_name",
+            "customer_name",
+            "subtotal"
+          ],
+          "rejected_ungrounded_fields": [],
+          "conflict_fields": []
+        },
+        "latency_seconds": 7.698
+      }
+    ]
+  },
+  "notes": "LLM values accepted only when grounded in source text; missing_total_honesty checks the model does not invent a total.",
+  "verification_route": "live local Ollama 0.40.26 (user-space install) + qwen2.5:1.5b (986 MB, Q4_K_M) on CPU, no GPU; LLM_TIMEOUT_SECONDS=180 for this run",
+  "host": "4 CPU, 7.8 GiB RAM total (heavily loaded during run, <0.5 GiB available), no GPU",
+  "latency_note": "first LLM call (38.2 s) includes model load; subsequent calls 7.6-9.3 s/doc on this loaded CPU host; labelled control needed no LLM call",
+  "failure_notes": [
+    "paragraph_bdt: LLM filled subtotal with the grounded-but-wrong total amount (17250); validation math (subtotal+tax != total) flags it for manual review",
+    "minimal_note: subtotal left null (model returned no usable value); stays null, never invented",
+    "missing_total_honesty: model correctly left tax/total null when absent"
+  ]
+}
