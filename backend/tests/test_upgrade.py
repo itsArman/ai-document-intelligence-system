@@ -184,3 +184,77 @@ def test_review_correction_clears_manual_review_and_original_served():
     assert fixed["errors"] == []
     history = client.get(f"/documents/{doc_id}/history").json()["history"]
     assert sum(1 for h in history if h["event"] == "correction") == 2
+
+
+def test_detail_by_id_survives_falling_out_of_first_page():
+    """Dashboard detail panel is keyed by ID: a document pushed out of the
+    latest-50 list page by newer uploads must stay fetchable by ID, and
+    offset pagination (Load more) must reach it without overlap."""
+    files = []
+    for i in range(55):
+        body = (
+            f"invoice_number,invoice_date,supplier_name,subtotal,tax,total,currency\n"
+            f"INV-PAGE-{i:03d},2026-12-15,Page Co,100,10,110,USD\n"
+        ).encode()
+        files.append(("files", (f"page-{i:03d}.csv", body, "text/csv")))
+    created = client.post("/documents/upload", files=files).json()["documents"]
+    assert len(created) == 55
+    oldest_id = created[0]["id"]
+    first = client.get("/documents", params={"limit": 50, "offset": 0}).json()
+    assert first["total"] >= 55
+    assert oldest_id not in {d["id"] for d in first["documents"]}
+    # get-by-id still returns the full detail for the panel
+    detail = client.get(f"/documents/{oldest_id}")
+    assert detail.status_code == 200
+    assert detail.json()["filename"] == "page-000.csv"
+    # Load-more page reaches it, disjoint from page 1
+    rest = client.get("/documents", params={"limit": 50, "offset": 50}).json()["documents"]
+    assert oldest_id in {d["id"] for d in rest}
+    assert not ({d["id"] for d in rest} & {d["id"] for d in first["documents"]})
+
+
+def test_export_selected_only_those_rows():
+    ids = []
+    for i in range(3):
+        body = (
+            f"Invoice Number,INV-SEL-{i}\nInvoice Date,2026-12-15\nSupplier,Sel Co\n"
+            "Customer,Buyer\nSubtotal,100.00\nTax,10.00\nTotal,110.00\nCurrency,USD\n"
+        ).encode()
+        res = client.post(
+            "/documents/upload", files=[("files", (f"sel-{i}.csv", body, "text/csv"))]
+        )
+        ids.append(res.json()["documents"][0]["id"])
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        if all(client.get(f"/documents/{i}").json()["status"] == "completed" for i in ids):
+            break
+        time.sleep(0.5)
+    picked = [ids[2], ids[0]]  # order preserved, middle one excluded
+    js = client.get("/export", params={"format": "json", "ids": ",".join(picked)}).json()
+    assert js["count"] == 2
+    assert [r["document_id"] for r in js["results"]] == picked
+    assert all("extracted_text" in r and "INV-SEL" in r["extracted_text"] for r in js["results"])
+    csv_res = client.get("/export", params={"format": "csv", "ids": ",".join(picked)})
+    assert csv_res.content.startswith(b"\xef\xbb\xbf")  # BOM kept for selected too
+    assert "selected" in csv_res.headers["content-disposition"]
+    rows = list(csv.DictReader(io.StringIO(csv_res.content.decode("utf-8-sig"))))
+    assert [r["document_id"] for r in rows] == picked
+    # unknown ids ignored, duplicates deduped
+    js = client.get(
+        "/export", params={"format": "json", "ids": f"{ids[1]},no-such-id,{ids[1]}"}
+    ).json()
+    assert js["count"] == 1 and js["results"][0]["document_id"] == ids[1]
+    # empty / over-cap selections are clear 400s, never a silent export-all
+    assert client.get("/export", params={"ids": " , "}).status_code == 400
+    many = ",".join(f"id-{i}" for i in range(5001))
+    assert client.get("/export", params={"ids": many}).status_code == 400
+
+
+def test_bangla_ocr_status_reason_in_health():
+    h = client.get("/health").json()
+    assert h["bangla_ocr"]["available"] == h["bangla_ocr_available"]
+    assert h["bangla_ocr"]["reason"] in (
+        "ready",
+        "tesseract_not_installed",
+        "ben_data_missing",
+    )
