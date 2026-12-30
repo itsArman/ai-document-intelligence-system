@@ -157,7 +157,7 @@ def score(result: dict, truth: dict) -> dict:
 
 
 def run(enabled: bool) -> list[dict]:
-    os.environ["LLM_FALLBACK"] = "ollama" if enabled else "disabled"
+    os.environ["LLM_MODE"] = "auto" if enabled else "off"
     from app.extraction import extract_invoice
 
     rows = []

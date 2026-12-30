@@ -1,0 +1,24 @@
+{
+  "dataset": "synthetic 20-page scanned (image-only) PDF, one invoice/page",
+  "pages": 20,
+  "pdf_bytes": 24310678,
+  "runs": [
+    {
+      "seconds": 46.94,
+      "parts": 20,
+      "failed_pages": [],
+      "ocr_concurrency": 1,
+      "wall_seconds_incl_startup": 47.23
+    },
+    {
+      "seconds": 37.2,
+      "parts": 20,
+      "failed_pages": [],
+      "ocr_concurrency": 2,
+      "wall_seconds_incl_startup": 37.89
+    }
+  ],
+  "speedup_parallel_vs_serial": 1.26,
+  "extrapolation_1000_pages_minutes": 31.0,
+  "extrapolation_note": "Linear extrapolation from measured per-page OCR time at OCR_CONCURRENCY=2; a real 1000-page scanned run was not measured. Progress (pages_done/total, failed_pages) is persisted during processing and failed pages retry via reprocess + page cache."
+}

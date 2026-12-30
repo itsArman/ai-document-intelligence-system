@@ -39,44 +39,140 @@ SCENARIO_COUNTS = [
     ("clean", 1720),
     ("total_mismatch", 100),
     ("missing_fields", 60),
-    ("duplicate", 60),       # 30 pairs sharing an invoice number
-    ("cross_verify", 40),    # 20 PDF+XLSX pairs
+    ("duplicate", 60),  # 30 pairs sharing an invoice number
+    ("cross_verify", 40),  # 20 PDF+XLSX pairs
     ("corrupted", 20),
 ]
-SUPPLIER_A = ["Dhaka", "Chattogram", "Khulna", "Rajshahi", "Sylhet", "Barisal",
-              "Narayanganj", "Gazipur", "Cumilla", "Rangpur", "Mymensingh", "Cox"]
-SUPPLIER_B = ["Traders", "Enterprise", "Supplies", "Logistics", "Pharma",
-              "Textiles", "Electronics", "Foods", "Packaging", "Medical",
-              "Stationery", "Engineering"]
+SUPPLIER_A = [
+    "Dhaka",
+    "Chattogram",
+    "Khulna",
+    "Rajshahi",
+    "Sylhet",
+    "Barisal",
+    "Narayanganj",
+    "Gazipur",
+    "Cumilla",
+    "Rangpur",
+    "Mymensingh",
+    "Cox",
+]
+SUPPLIER_B = [
+    "Traders",
+    "Enterprise",
+    "Supplies",
+    "Logistics",
+    "Pharma",
+    "Textiles",
+    "Electronics",
+    "Foods",
+    "Packaging",
+    "Medical",
+    "Stationery",
+    "Engineering",
+]
 SUPPLIER_C = ["Ltd", "Limited", "Co", "Group", "International", ""]
-CUSTOMER_A = ["Care", "City", "Green", "United", "National", "Prime", "Royal",
-              "Sunrise", "Metro", "Trust", "Hope", "Life"]
-CUSTOMER_B = ["Hospital", "Clinic", "Pharmacy", "Hotel", "School", "College",
-              "Services", "Mart", "Diagnostics", "Foundation", "Institute", "Store"]
-ITEMS = ["Widget", "Gadget", "Cable", "Adapter", "Notebook", "Printer Paper",
-         "Gloves Box", "Syringe Pack", "Office Chair", "Desk Lamp", "Router",
-         "Keyboard", "Mouse", "Monitor Stand", "Cleaning Kit", "Toner Cartridge",
-         "Bandage Roll", "Thermometer", "File Folder", "Pen Set"]
+CUSTOMER_A = [
+    "Care",
+    "City",
+    "Green",
+    "United",
+    "National",
+    "Prime",
+    "Royal",
+    "Sunrise",
+    "Metro",
+    "Trust",
+    "Hope",
+    "Life",
+]
+CUSTOMER_B = [
+    "Hospital",
+    "Clinic",
+    "Pharmacy",
+    "Hotel",
+    "School",
+    "College",
+    "Services",
+    "Mart",
+    "Diagnostics",
+    "Foundation",
+    "Institute",
+    "Store",
+]
+ITEMS = [
+    "Widget",
+    "Gadget",
+    "Cable",
+    "Adapter",
+    "Notebook",
+    "Printer Paper",
+    "Gloves Box",
+    "Syringe Pack",
+    "Office Chair",
+    "Desk Lamp",
+    "Router",
+    "Keyboard",
+    "Mouse",
+    "Monitor Stand",
+    "Cleaning Kit",
+    "Toner Cartridge",
+    "Bandage Roll",
+    "Thermometer",
+    "File Folder",
+    "Pen Set",
+]
 CURRENCIES = [("USD", "$"), ("BDT", "Tk "), ("EUR", "€"), ("GBP", "£")]
 LABEL_SETS = [
-    dict(num="Invoice Number", date="Invoice Date", sup="Supplier",
-         cus="Customer", sub="Subtotal", tax="Tax", tot="Total", cur="Currency"),
-    dict(num="Bill No", date="Bill Date", sup="Vendor", cus="Billed To",
-         sub="Sub Total", tax="VAT", tot="Grand Total", cur="Currency"),
-    dict(num="Invoice No", date="Date", sup="Seller", cus="Buyer",
-         sub="Net Amount", tax="Tax Amount", tot="Amount Payable", cur="Currency"),
+    dict(
+        num="Invoice Number",
+        date="Invoice Date",
+        sup="Supplier",
+        cus="Customer",
+        sub="Subtotal",
+        tax="Tax",
+        tot="Total",
+        cur="Currency",
+    ),
+    dict(
+        num="Bill No",
+        date="Bill Date",
+        sup="Vendor",
+        cus="Billed To",
+        sub="Sub Total",
+        tax="VAT",
+        tot="Grand Total",
+        cur="Currency",
+    ),
+    dict(
+        num="Invoice No",
+        date="Date",
+        sup="Seller",
+        cus="Buyer",
+        sub="Net Amount",
+        tax="Tax Amount",
+        tot="Amount Payable",
+        cur="Currency",
+    ),
 ]
 DATE_FORMATS = ["%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d %b %Y", "%m/%d/%Y"]
 MISSING_ROTATION = [
-    ["total"], ["invoice_number"], ["supplier_name"], ["invoice_date"],
-    ["customer_name", "tax"], ["subtotal", "tax"], ["currency"],
+    ["total"],
+    ["invoice_number"],
+    ["supplier_name"],
+    ["invoice_date"],
+    ["customer_name", "tax"],
+    ["subtotal", "tax"],
+    ["currency"],
     ["customer_name"],
 ]
 
 
 def font(size=21):
-    for p in ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-              "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"):
+    for p in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    ):
         if Path(p).exists():
             return ImageFont.truetype(p, size)
     return ImageFont.load_default()
@@ -88,9 +184,14 @@ def make_invoice(rng: random.Random, idx: int) -> dict:
     for _ in range(n_items):
         qty = rng.randint(1, 12)
         price = round(rng.uniform(4, 480), 2)
-        items.append(dict(description=f"{rng.choice(ITEMS)} {chr(65 + rng.randint(0, 25))}",
-                          quantity=qty, unit_price=price,
-                          amount=round(qty * price, 2)))
+        items.append(
+            dict(
+                description=f"{rng.choice(ITEMS)} {chr(65 + rng.randint(0, 25))}",
+                quantity=qty,
+                unit_price=price,
+                amount=round(qty * price, 2),
+            )
+        )
     subtotal = round(sum(i["amount"] for i in items), 2)
     tax_rate = rng.choice([0, 0.05, 0.075, 0.10, 0.15])
     tax = round(subtotal * tax_rate, 2)
@@ -99,12 +200,18 @@ def make_invoice(rng: random.Random, idx: int) -> dict:
     return dict(
         invoice_number=f"INV-{d.year}-{idx:05d}",
         invoice_date=d.isoformat(),
-        supplier_name=(f"{rng.choice(SUPPLIER_A)} {rng.choice(SUPPLIER_B)} "
-                       f"{rng.choice(SUPPLIER_C)}").strip(),
+        supplier_name=(
+            f"{rng.choice(SUPPLIER_A)} {rng.choice(SUPPLIER_B)} {rng.choice(SUPPLIER_C)}"
+        ).strip(),
         customer_name=f"{rng.choice(CUSTOMER_A)} {rng.choice(CUSTOMER_B)}",
-        subtotal=subtotal, tax=tax, total=round(subtotal + tax, 2),
-        currency=cur, symbol=symbol, line_items=items,
-        _date_obj=d, _labels=rng.choices(LABEL_SETS, weights=[60, 25, 15])[0],
+        subtotal=subtotal,
+        tax=tax,
+        total=round(subtotal + tax, 2),
+        currency=cur,
+        symbol=symbol,
+        line_items=items,
+        _date_obj=d,
+        _labels=rng.choices(LABEL_SETS, weights=[60, 25, 15])[0],
         _date_fmt=rng.choice(DATE_FORMATS),
         _symbol_total=rng.random() < 0.25,
     )
@@ -114,8 +221,9 @@ def visible_fields(inv: dict, missing: list[str]) -> list[tuple[str, str]]:
     """(label, value) rows actually printed on the document."""
     lab = inv["_labels"]
     money = lambda v: f"{v:,.2f}"  # noqa: E731
-    total_val = (f"{inv['symbol']}{money(inv['total'])}" if inv["_symbol_total"]
-                 else money(inv["total"]))
+    total_val = (
+        f"{inv['symbol']}{money(inv['total'])}" if inv["_symbol_total"] else money(inv["total"])
+    )
     rows = [
         ("invoice_number", lab["num"], inv["invoice_number"]),
         ("invoice_date", lab["date"], inv["_date_obj"].strftime(inv["_date_fmt"])),
@@ -134,8 +242,9 @@ def text_lines(inv: dict, missing: list[str]) -> list[str]:
     lines += [f"{label}: {value}" for label, value in visible_fields(inv, missing)]
     lines += ["", "Line Items:"]
     for it in inv["line_items"]:
-        lines.append(f"{it['description']} x{it['quantity']} @ "
-                     f"{it['unit_price']:,.2f} = {it['amount']:,.2f}")
+        lines.append(
+            f"{it['description']} x{it['quantity']} @ {it['unit_price']:,.2f} = {it['amount']:,.2f}"
+        )
     return lines
 
 
@@ -169,17 +278,30 @@ def render_image(inv, missing, rng, degrade=None) -> Image.Image:
         img = img.resize((330, 230)).resize((920, 640))
     elif degrade == "combined":
         img = ImageEnhance.Contrast(
-            img.rotate(5, expand=True, fillcolor="white")
-               .filter(ImageFilter.GaussianBlur(1.5))).enhance(0.45)
+            img.rotate(5, expand=True, fillcolor="white").filter(ImageFilter.GaussianBlur(1.5))
+        ).enhance(0.45)
     return img
 
 
-DEGRADE_CYCLE = [None, None, None, "skew", "blurred", "noisy", "low_contrast",
-                 "rotated90", "dark", "low_res", "combined", "rotated180"]
+DEGRADE_CYCLE = [
+    None,
+    None,
+    None,
+    "skew",
+    "blurred",
+    "noisy",
+    "low_contrast",
+    "rotated90",
+    "dark",
+    "low_res",
+    "combined",
+    "rotated180",
+]
 
 
 def pdf_digital(inv, missing, rng, multipage=False) -> bytes:
     import fitz
+
     doc = fitz.open()
     lines = text_lines(inv, missing)
     page = doc.new_page()
@@ -190,19 +312,20 @@ def pdf_digital(inv, missing, rng, multipage=False) -> bytes:
     if multipage:
         for p in range(rng.randint(1, 4)):
             pg = doc.new_page()
-            pg.insert_text((72, 72), f"Invoice {inv['invoice_number']} - page {p + 2}",
-                           fontsize=13)
-            pg.insert_text((72, 110), "Delivery notes and terms (synthetic).",
-                           fontsize=11)
+            pg.insert_text((72, 72), f"Invoice {inv['invoice_number']} - page {p + 2}", fontsize=13)
+            pg.insert_text((72, 110), "Delivery notes and terms (synthetic).", fontsize=11)
             for j, it in enumerate(inv["line_items"]):
-                pg.insert_text((72, 150 + j * 24),
-                               f"Item detail: {it['description']} qty {it['quantity']}",
-                               fontsize=11)
+                pg.insert_text(
+                    (72, 150 + j * 24),
+                    f"Item detail: {it['description']} qty {it['quantity']}",
+                    fontsize=11,
+                )
     return doc.tobytes(deflate=True)
 
 
 def pdf_scan(inv, missing, rng, degrade) -> bytes:
     import fitz
+
     img = render_image(inv, missing, rng, degrade)
     buf = io.BytesIO()
     img.save(buf, "JPEG", quality=72)
@@ -214,6 +337,7 @@ def pdf_scan(inv, missing, rng, degrade) -> bytes:
 
 def xlsx_bytes(inv, missing, rng, multisheet=False) -> bytes:
     from openpyxl import Workbook
+
     wb = Workbook()
     ws = wb.active
     ws.title = "Invoice"
@@ -226,11 +350,14 @@ def xlsx_bytes(inv, missing, rng, multisheet=False) -> bytes:
         target.append(["Description", "Quantity", "Unit Price", "Amount"])
     for it in inv["line_items"]:
         if multisheet:
-            target.append([it["description"], it["quantity"],
-                           it["unit_price"], it["amount"]])
+            target.append([it["description"], it["quantity"], it["unit_price"], it["amount"]])
         else:
-            target.append([f"{it['description']} x{it['quantity']} @ "
-                           f"{it['unit_price']:,.2f} = {it['amount']:,.2f}"])
+            target.append(
+                [
+                    f"{it['description']} x{it['quantity']} @ "
+                    f"{it['unit_price']:,.2f} = {it['amount']:,.2f}"
+                ]
+            )
     if multisheet:
         wb.create_sheet("Notes").append(["Synthetic test invoice - not a real document"])
     buf = io.BytesIO()
@@ -240,6 +367,7 @@ def xlsx_bytes(inv, missing, rng, multisheet=False) -> bytes:
 
 def xls_bytes(inv, missing) -> bytes:
     import xlwt
+
     wb = xlwt.Workbook()
     ws = wb.add_sheet("Invoice")
     r = 0
@@ -251,8 +379,12 @@ def xls_bytes(inv, missing) -> bytes:
     ws.write(r, 0, "Line Items")
     for it in inv["line_items"]:
         r += 1
-        ws.write(r, 0, f"{it['description']} x{it['quantity']} @ "
-                       f"{it['unit_price']:,.2f} = {it['amount']:,.2f}")
+        ws.write(
+            r,
+            0,
+            f"{it['description']} x{it['quantity']} @ "
+            f"{it['unit_price']:,.2f} = {it['amount']:,.2f}",
+        )
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
@@ -266,18 +398,22 @@ def csv_bytes(inv, missing) -> bytes:
     w.writerow([])
     w.writerow(["Line Items"])
     for it in inv["line_items"]:
-        w.writerow([f"{it['description']} x{it['quantity']} @ "
-                    f"{it['unit_price']:,.2f} = {it['amount']:,.2f}"])
+        w.writerow(
+            [
+                f"{it['description']} x{it['quantity']} @ "
+                f"{it['unit_price']:,.2f} = {it['amount']:,.2f}"
+            ]
+        )
     return buf.getvalue().encode()
 
 
 def bonus_1000_page_pdf() -> bytes:
     import fitz
+
     doc = fitz.open()
     for i in range(1, 1001):
         page = doc.new_page()
-        page.insert_text((72, 72), f"Synthetic bulk invoice page {i} of 1000",
-                         fontsize=13)
+        page.insert_text((72, 72), f"Synthetic bulk invoice page {i} of 1000", fontsize=13)
         page.insert_text((72, 110), f"Invoice Number: INV-BULK-{i:05d}", fontsize=12)
         page.insert_text((72, 140), f"Total: {i}.00", fontsize=12)
     return doc.tobytes(deflate=True, garbage=3)
@@ -316,13 +452,16 @@ def build_plan(rng):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default=str(
-        Path.home() / "workspace/your_files/care-guide-2000-test-documents.zip"))
+    ap.add_argument(
+        "--out",
+        default=str(Path.home() / "workspace/your_files/care-guide-2000-test-documents.zip"),
+    )
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
     rng = random.Random(args.seed)
     try:
         import xlwt  # noqa: F401
+
         have_xlwt = True
     except ImportError:
         have_xlwt = False
@@ -340,9 +479,16 @@ def main():
             invoices[b] = dict(invoices[a])
             invoices[b]["total"] = round(invoices[a]["total"] + 25.00, 2)
 
-    ext = {"pdf_digital": "pdf", "pdf_scan": "pdf", "jpg": "jpg", "png": "png",
-           "tiff": "tiff", "xlsx": "xlsx", "xls": "xls" if have_xlwt else "xlsx",
-           "csv": "csv"}
+    ext = {
+        "pdf_digital": "pdf",
+        "pdf_scan": "pdf",
+        "jpg": "jpg",
+        "png": "png",
+        "tiff": "tiff",
+        "xlsx": "xlsx",
+        "xls": "xls" if have_xlwt else "xlsx",
+        "csv": "csv",
+    }
     counters = Counter()
     degrade_i = Counter()
     rows = []
@@ -359,8 +505,7 @@ def main():
                 missing = MISSING_ROTATION[i % len(MISSING_ROTATION)]
             if scenario == "total_mismatch":
                 inv = dict(inv)
-                inv["total"] = round(inv["total"] + rng.choice(
-                    [5, 10, 25, 50, -7.5]), 2)
+                inv["total"] = round(inv["total"] + rng.choice([5, 10, 25, 50, -7.5]), 2)
             degrade = None
             if fmt in ("jpg", "png", "tiff", "pdf_scan"):
                 degrade = DEGRADE_CYCLE[degrade_i[fmt] % len(DEGRADE_CYCLE)]
@@ -382,8 +527,7 @@ def main():
             elif fmt == "xlsx":
                 data = xlsx_bytes(inv, missing, rng, multisheet=(n % 3 == 0))
             elif fmt == "xls":
-                data = xls_bytes(inv, missing) if have_xlwt else \
-                    xlsx_bytes(inv, missing, rng)
+                data = xls_bytes(inv, missing) if have_xlwt else xlsx_bytes(inv, missing, rng)
             else:
                 data = csv_bytes(inv, missing)
             if scenario == "corrupted":
@@ -392,18 +536,46 @@ def main():
             filename = f"documents/{fmt}/{tag}-{n:04d}.{ext[fmt]}"
             z.writestr(filename, data)
 
-            gt = {k: (None if k in missing else inv[k]) for k in
-                  ("invoice_number", "invoice_date", "supplier_name",
-                   "customer_name", "subtotal", "tax", "total", "currency")}
-            rows.append(dict(filename=filename, format=fmt, scenario=scenario,
-                             degradation=degrade or "", **gt,
-                             line_items=inv["line_items"]))
+            gt = {
+                k: (None if k in missing else inv[k])
+                for k in (
+                    "invoice_number",
+                    "invoice_date",
+                    "supplier_name",
+                    "customer_name",
+                    "subtotal",
+                    "tax",
+                    "total",
+                    "currency",
+                )
+            }
+            rows.append(
+                dict(
+                    filename=filename,
+                    format=fmt,
+                    scenario=scenario,
+                    degradation=degrade or "",
+                    **gt,
+                    line_items=inv["line_items"],
+                )
+            )
 
         z.writestr("bonus-1000-page.pdf", bonus_1000_page_pdf())
 
-        gt_fields = ["filename", "format", "scenario", "degradation",
-                     "invoice_number", "invoice_date", "supplier_name",
-                     "customer_name", "subtotal", "tax", "total", "currency"]
+        gt_fields = [
+            "filename",
+            "format",
+            "scenario",
+            "degradation",
+            "invoice_number",
+            "invoice_date",
+            "supplier_name",
+            "customer_name",
+            "subtotal",
+            "tax",
+            "total",
+            "currency",
+        ]
         buf = io.StringIO()
         w = csv.DictWriter(buf, fieldnames=gt_fields)
         w.writeheader()
@@ -456,10 +628,12 @@ poll document status, then compare extracted fields with ground truth.
 """
         z.writestr("README.md", readme)
 
-    print(f"wrote {out_path} ({out_path.stat().st_size / 1e6:.1f} MB), "
-          f"{len(rows)} documents, xlwt={have_xlwt}")
-    print("formats:", dict(Counter(r['format'] for r in rows)))
-    print("scenarios:", dict(Counter(r['scenario'] for r in rows)))
+    print(
+        f"wrote {out_path} ({out_path.stat().st_size / 1e6:.1f} MB), "
+        f"{len(rows)} documents, xlwt={have_xlwt}"
+    )
+    print("formats:", dict(Counter(r["format"] for r in rows)))
+    print("scenarios:", dict(Counter(r["scenario"] for r in rows)))
 
 
 if __name__ == "__main__":

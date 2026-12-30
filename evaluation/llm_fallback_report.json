@@ -7,7 +7,7 @@
   ],
   "rules_only": {
     "field_accuracy": 0.3542,
-    "avg_latency_seconds": 0.009,
+    "avg_latency_seconds": 0.012,
     "cases": [
       {
         "case": "paragraph_usd",
@@ -33,9 +33,10 @@
           "currency": "USD"
         },
         "llm": {
-          "status": "disabled"
+          "status": "unavailable:off",
+          "model": "qwen2.5:1.5b"
         },
-        "latency_seconds": 0.053
+        "latency_seconds": 0.067
       },
       {
         "case": "paragraph_bdt",
@@ -61,9 +62,10 @@
           "currency": "BDT"
         },
         "llm": {
-          "status": "disabled"
+          "status": "unavailable:off",
+          "model": "qwen2.5:1.5b"
         },
-        "latency_seconds": 0.001
+        "latency_seconds": 0.002
       },
       {
         "case": "email_style",
@@ -89,9 +91,10 @@
           "currency": "EUR"
         },
         "llm": {
-          "status": "disabled"
+          "status": "unavailable:off",
+          "model": "qwen2.5:1.5b"
         },
-        "latency_seconds": 0.0
+        "latency_seconds": 0.001
       },
       {
         "case": "minimal_note",
@@ -117,7 +120,8 @@
           "currency": "GBP"
         },
         "llm": {
-          "status": "disabled"
+          "status": "unavailable:off",
+          "model": "qwen2.5:1.5b"
         },
         "latency_seconds": 0.0
       },
@@ -145,9 +149,10 @@
           "currency": "USD"
         },
         "llm": {
-          "status": "disabled"
+          "status": "unavailable:off",
+          "model": "qwen2.5:1.5b"
         },
-        "latency_seconds": 0.0
+        "latency_seconds": 0.001
       },
       {
         "case": "missing_total_honesty",
@@ -173,15 +178,16 @@
           "currency": "USD"
         },
         "llm": {
-          "status": "disabled"
+          "status": "unavailable:off",
+          "model": "qwen2.5:1.5b"
         },
-        "latency_seconds": 0.0
+        "latency_seconds": 0.001
       }
     ]
   },
   "rules_plus_local_llm": {
     "field_accuracy": 0.9583,
-    "avg_latency_seconds": 12.028,
+    "avg_latency_seconds": 11.525,
     "cases": [
       {
         "case": "paragraph_usd",
@@ -209,7 +215,7 @@
         "llm": {
           "status": "ok",
           "model": "qwen2.5:1.5b",
-          "latency_ms": 38244.7,
+          "latency_ms": 32416.3,
           "asked_fields": [
             "invoice_number",
             "invoice_date",
@@ -231,7 +237,7 @@
           "rejected_ungrounded_fields": [],
           "conflict_fields": []
         },
-        "latency_seconds": 38.246
+        "latency_seconds": 32.439
       },
       {
         "case": "paragraph_bdt",
@@ -259,7 +265,7 @@
         "llm": {
           "status": "ok",
           "model": "qwen2.5:1.5b",
-          "latency_ms": 9329.3,
+          "latency_ms": 9912.0,
           "asked_fields": [
             "invoice_number",
             "invoice_date",
@@ -281,7 +287,7 @@
           "rejected_ungrounded_fields": [],
           "conflict_fields": []
         },
-        "latency_seconds": 9.33
+        "latency_seconds": 9.933
       },
       {
         "case": "email_style",
@@ -309,7 +315,7 @@
         "llm": {
           "status": "ok",
           "model": "qwen2.5:1.5b",
-          "latency_ms": 9294.3,
+          "latency_ms": 10586.1,
           "asked_fields": [
             "invoice_number",
             "invoice_date",
@@ -332,7 +338,7 @@
           "rejected_ungrounded_fields": [],
           "conflict_fields": []
         },
-        "latency_seconds": 9.295
+        "latency_seconds": 10.591
       },
       {
         "case": "minimal_note",
@@ -360,7 +366,7 @@
         "llm": {
           "status": "ok",
           "model": "qwen2.5:1.5b",
-          "latency_ms": 7598.0,
+          "latency_ms": 7900.5,
           "asked_fields": [
             "invoice_number",
             "invoice_date",
@@ -380,7 +386,7 @@
           "rejected_ungrounded_fields": [],
           "conflict_fields": []
         },
-        "latency_seconds": 7.599
+        "latency_seconds": 7.902
       },
       {
         "case": "labelled_control",
@@ -406,7 +412,8 @@
           "currency": "USD"
         },
         "llm": {
-          "status": "not_needed"
+          "status": "not_needed",
+          "model": "qwen2.5:1.5b"
         },
         "latency_seconds": 0.0
       },
@@ -436,7 +443,7 @@
         "llm": {
           "status": "ok",
           "model": "qwen2.5:1.5b",
-          "latency_ms": 7697.1,
+          "latency_ms": 8284.8,
           "asked_fields": [
             "invoice_number",
             "invoice_date",
@@ -457,17 +464,9 @@
           "rejected_ungrounded_fields": [],
           "conflict_fields": []
         },
-        "latency_seconds": 7.698
+        "latency_seconds": 8.286
       }
     ]
   },
-  "notes": "LLM values accepted only when grounded in source text; missing_total_honesty checks the model does not invent a total.",
-  "verification_route": "live local Ollama 0.40.26 (user-space install) + qwen2.5:1.5b (986 MB, Q4_K_M) on CPU, no GPU; LLM_TIMEOUT_SECONDS=180 for this run",
-  "host": "4 CPU, 7.8 GiB RAM total (heavily loaded during run, <0.5 GiB available), no GPU",
-  "latency_note": "first LLM call (38.2 s) includes model load; subsequent calls 7.6-9.3 s/doc on this loaded CPU host; labelled control needed no LLM call",
-  "failure_notes": [
-    "paragraph_bdt: LLM filled subtotal with the grounded-but-wrong total amount (17250); validation math (subtotal+tax != total) flags it for manual review",
-    "minimal_note: subtotal left null (model returned no usable value); stays null, never invented",
-    "missing_total_honesty: model correctly left tax/total null when absent"
-  ]
+  "notes": "LLM values accepted only when grounded in source text; missing_total_honesty checks the model does not invent a total."
 }

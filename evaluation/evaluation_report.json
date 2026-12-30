@@ -16,8 +16,8 @@
     "currency": 1.0
   },
   "overall_field_accuracy": 0.9937,
-  "avg_processing_seconds": 0.0323,
-  "max_processing_seconds": 0.6103,
+  "avg_processing_seconds": 0.192,
+  "max_processing_seconds": 3.5152,
   "notes": "Case INV-2026-017 omits supplier (extraction must return null); INV-2026-018 has a wrong total (validation must flag TOTAL_MISMATCH).",
   "details": [
     {
