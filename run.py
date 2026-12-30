@@ -11,8 +11,11 @@ Both end up here. This script:
      already installed, so re-runs are fast);
   3. npm-ci's the frontend when node_modules is missing (npm.cmd on
      Windows, so PowerShell execution policy cannot block it);
-  4. checks optional Tesseract (Bangla OCR) and prints install guidance
-     when absent, but continues without it;
+  4. sets up Bangla OCR: on Windows installs Tesseract via winget when
+     missing (silent; may show one UAC prompt), then downloads ben+eng
+     traineddata into project-local tessdata/ (the winget package ships
+     only eng+osd and Program Files needs admin to write). Failure at any
+     step prints exact manual steps and startup continues without it;
   5. starts backend (:8000) + frontend (:5173), waits for health,
      opens the browser. Ctrl+C stops both.
 """
@@ -189,56 +192,166 @@ def ensure_frontend_deps() -> None:
         subprocess.run([npm, "install"], cwd=cwd, check=True)
 
 
-def check_tesseract() -> bool:
-    """Optional Bangla OCR engine: report, never block startup."""
-    exe = os.environ.get("TESSERACT_CMD") or shutil.which("tesseract")
-    if not exe and is_windows():
-        for guess in (
+TESSDATA_URL = "https://raw.githubusercontent.com/tesseract-ocr/tessdata/main/{lang}.traineddata"
+WINGET_TESSERACT_ID = "UB-Mannheim.TesseractOCR"
+
+
+def tessdata_dir(root: Path = ROOT) -> Path:
+    """Project-local tessdata: no admin needed, survives reinstalls."""
+    return root / "tessdata"
+
+
+def traineddata_url(lang: str) -> str:
+    return TESSDATA_URL.format(lang=lang)
+
+
+def winget_tesseract_command() -> list[str]:
+    """Silent winget install. Verified behaviour of this package: installs
+    to C:\\Program Files\\Tesseract-OCR (so Windows may show one UAC prompt),
+    ships only eng+osd language data, and does not add itself to PATH."""
+    return [
+        "winget",
+        "install",
+        "-e",
+        "--id",
+        WINGET_TESSERACT_ID,
+        "--silent",
+        "--disable-interactivity",
+        "--accept-source-agreements",
+        "--accept-package-agreements",
+    ]
+
+
+def find_tesseract(platform: str | None = None) -> str | None:
+    exe = os.environ.get("TESSERACT_CMD")
+    if exe and Path(exe).exists():
+        return exe
+    found = shutil.which("tesseract")
+    if found:
+        return found
+    if is_windows(platform):
+        guesses = [
             r"C:\Program Files\Tesseract-OCR\tesseract.exe",
             r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
-        ):
+        ]
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            guesses.append(str(Path(local) / "Programs" / "Tesseract-OCR" / "tesseract.exe"))
+        for guess in guesses:
             if Path(guess).exists():
-                exe = guess
-                break
-    if exe:
-        try:
-            langs = subprocess.run(
-                [exe, "--list-langs"], capture_output=True, text=True, timeout=20
-            ).stdout
-        except (OSError, subprocess.TimeoutExpired):
-            langs = ""
-        if "ben" in langs.split():
-            say("Bangla OCR (Tesseract ben) পাওয়া গেছে", "Bangla OCR ready (Tesseract ben)")
-            return True
-        say(
-            "Tesseract আছে কিন্তু Bangla (ben) data নাই",
-            "Tesseract found but Bengali (ben) data missing; Bangla OCR off",
-        )
-    else:
-        say(
-            "Bangla OCR-এর Tesseract নাই, ছাড়াই চলবে",
-            "Tesseract not found; continuing without Bangla OCR",
-        )
+                return guess
+    return None
+
+
+def tesseract_langs(exe: str, prefix: Path | None = None) -> set[str]:
+    env = dict(os.environ)
+    if prefix is not None:
+        env["TESSDATA_PREFIX"] = str(prefix)
+    try:
+        out = subprocess.run(
+            [exe, "--list-langs"], capture_output=True, text=True, timeout=30, env=env
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    return {ln.strip() for ln in out.splitlines()[1:] if ln.strip()}
+
+
+def download_traineddata(lang: str, dest_dir: Path) -> bool:
+    """Download one .traineddata atomically; reject HTML/error pages."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / f"{lang}.traineddata"
+    if dest.exists() and dest.stat().st_size > 100_000:
+        return True
+    tmp = dest.with_suffix(".part")
+    try:
+        with urllib.request.urlopen(traineddata_url(lang), timeout=120) as resp:
+            data = resp.read()
+    except OSError:
+        return False
+    if len(data) < 100_000 or data[:1] == b"<":  # real models are MBs, not HTML
+        return False
+    tmp.write_bytes(data)
+    tmp.replace(dest)
+    return True
+
+
+def _bangla_manual_help() -> None:
     if is_windows():
         print(
-            "  Bangla OCR চাইলে / For Bangla OCR: winget install UB-Mannheim.TesseractOCR"
-            "  (installer-এ Bengali language tick দিও / tick Bengali in the installer)"
+            "  হাতে install / Manual: winget install UB-Mannheim.TesseractOCR"
+            " তারপর আবার START দাও (ben data নিজে নেমে যাবে) / then run START"
+            " again (Bengali data downloads automatically)."
         )
     elif sys.platform == "darwin":
-        print("  Bangla OCR চাইলে / For Bangla OCR: brew install tesseract tesseract-lang")
+        print("  হাতে install / Manual: brew install tesseract tesseract-lang, তারপর START আবার দাও")
     else:
         print(
-            "  Bangla OCR চাইলে / For Bangla OCR: sudo apt install tesseract-ocr tesseract-ocr-ben"
+            "  হাতে install / Manual: sudo apt install tesseract-ocr"
+            " tesseract-ocr-ben, তারপর START আবার দাও"
         )
-    return False
 
 
-def spawn(cmd: list[str], cwd: Path) -> subprocess.Popen:
+def ensure_bangla_ocr() -> dict[str, str]:
+    """Make Bangla OCR work if at all possible; return env for the backend.
+
+    Never blocks startup: any failure prints manual steps and returns {}
+    (English OCR + Bangla digital-text extraction still work).
+    Opt out with SKIP_BANGLA_OCR_INSTALL=1.
+    """
+    if os.environ.get("SKIP_BANGLA_OCR_INSTALL"):
+        say("Bangla OCR setup skip করা হইছে", "Bangla OCR setup skipped by env")
+        return {}
+    exe = find_tesseract()
+    if exe is None and is_windows() and shutil.which("winget"):
+        say(
+            "Bangla OCR-এর জন্য Tesseract install হইতেছে (UAC prompt আসলে Yes দিও)",
+            "Installing Tesseract for Bangla OCR via winget (approve UAC if asked)",
+        )
+        try:
+            subprocess.run(winget_tesseract_command(), timeout=900)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        exe = find_tesseract()
+    if exe is None:
+        say(
+            "Tesseract নাই, Bangla scan OCR ছাড়াই চলবে",
+            "Tesseract not found; continuing without Bangla scan OCR",
+        )
+        _bangla_manual_help()
+        return {}
+    if {"ben", "eng"} <= tesseract_langs(exe):
+        say("Bangla OCR ready (Tesseract ben+eng)", "Bangla OCR ready (Tesseract ben+eng)")
+        return {"TESSERACT_CMD": exe}
+    # Binary exists but ben missing (the winget default): fetch ben+eng
+    # into project-local tessdata — no admin, and both are needed because
+    # TESSDATA_PREFIX hides the system tessdata entirely.
+    local = tessdata_dir()
+    say(
+        "Bangla (ben) OCR data download হইতেছে",
+        "Downloading Bengali (ben) + English OCR data into tessdata/",
+    )
+    if all(download_traineddata(lang, local) for lang in ("ben", "eng")) and {
+        "ben",
+        "eng",
+    } <= tesseract_langs(exe, local):
+        say("Bangla OCR ready (project tessdata)", "Bangla OCR ready (project tessdata/)")
+        return {"TESSERACT_CMD": exe, "TESSDATA_PREFIX": str(local)}
+    say(
+        "Bangla data download হয় নাই, Bangla scan OCR ছাড়াই চলবে",
+        "Bengali data download failed; continuing without Bangla scan OCR",
+    )
+    _bangla_manual_help()
+    return {"TESSERACT_CMD": exe}
+
+
+def spawn(cmd: list[str], cwd: Path, env: dict | None = None) -> subprocess.Popen:
     """Start in its own process group so Ctrl+C cleanup kills children
     too (npm -> vite would otherwise survive as an orphan)."""
     if is_windows():
-        return subprocess.Popen(cmd, cwd=cwd, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
-    return subprocess.Popen(cmd, cwd=cwd, start_new_session=True)
+        return subprocess.Popen(
+            cmd, cwd=cwd, env=env, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
+        )
+    return subprocess.Popen(cmd, cwd=cwd, env=env, start_new_session=True)
 
 
 def stop_process(proc: subprocess.Popen) -> None:
@@ -265,15 +378,15 @@ def wait_healthy(url: str, timeout: float = 120.0) -> bool:
     return False
 
 
-def setup() -> Path:
+def setup() -> tuple[Path, dict[str, str]]:
     py312 = find_python312()
     if py312 is None:
         raise SystemExit(python_missing_help())
     vpy = ensure_venv(py312)
     ensure_backend_deps(vpy)
     ensure_frontend_deps()
-    check_tesseract()
-    return vpy
+    bangla_env = ensure_bangla_ocr()
+    return vpy, bangla_env
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -303,7 +416,7 @@ def main(argv: list[str] | None = None) -> int:
             [*py312, str(Path(__file__).resolve()), *(argv or sys.argv[1:])], env=env
         ).returncode
 
-    setup()
+    _vpy, bangla_env = setup()
     if args.setup_only:
         say(
             "Setup শেষ। চালাইতে START.bat / ./start.sh দাও",
@@ -321,7 +434,9 @@ def main(argv: list[str] | None = None) -> int:
                     "backend window and run START again."
                 )
             say("Backend চালু হইতেছে", f"Starting backend on :{BACKEND_PORT}")
-            procs.append(spawn(backend_command(), ROOT / "backend"))
+            procs.append(
+                spawn(backend_command(), ROOT / "backend", env={**os.environ, **bangla_env})
+            )
         if not args.backend_only:
             if not port_free(FRONTEND_PORT):
                 raise SystemExit(

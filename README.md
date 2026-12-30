@@ -88,9 +88,23 @@ http://localhost:5173. Ctrl+C stops both. Re-running START is fast —
 installed packages are detected and skipped, it just starts.
 Prerequisites: Python **3.12** and Node 22+ already on the machine
 (the launcher checks and prints the exact install command if missing;
-it never silently uses the wrong Python). Optional Tesseract with
-Bengali data enables Bangla OCR — the launcher checks and prints
-install guidance, and runs fine without it.
+it never silently uses the wrong Python).
+**Bangla OCR is set up automatically:** on Windows the launcher installs
+Tesseract via winget when missing (`winget install -e --id
+UB-Mannheim.TesseractOCR --silent`; the package installs to
+`C:\Program Files\Tesseract-OCR`, so Windows may show **one UAC prompt —
+approve it**; it ships only eng+osd data and does not set PATH), then
+downloads `ben`+`eng` traineddata from the official
+[tesseract-ocr/tessdata](https://github.com/tesseract-ocr/tessdata) repo
+into project-local `tessdata/` (no admin needed) and points the backend
+at it. On Linux/Mac it prints the exact install command
+(`sudo apt install tesseract-ocr tesseract-ocr-ben` /
+`brew install tesseract tesseract-lang`) and, once the binary exists,
+downloads the data the same way. If any step fails (no winget, UAC
+declined, no network) it prints manual steps and startup continues —
+English OCR and Bangla digital-text extraction still work, and the
+dashboard header says why Bangla OCR is not ready. Opt out with
+`SKIP_BANGLA_OCR_INSTALL=1`.
 Troubleshooting: Python 3.13+ cannot install the OCR library
 (rapidocr-onnxruntime has no wheel) — install 3.12 alongside, e.g.
 Windows `winget install -e --id Python.Python.3.12`; PowerShell
@@ -189,12 +203,14 @@ uploads in `backend/uploads/` (`UPLOAD_DIR`). Schema, ERD and indexes:
 ## Bangla OCR, fields, limits, export
 - **Bangla (বাংলা) invoices:** extraction understands Bangla labels
   (ইনভয়েস নম্বর, তারিখ, সরবরাহকারী, ক্রেতা, উপমোট, ভ্যাট, সর্বমোট…),
-  Bangla digits (০-৯) and টাকা/৳ → BDT. For scanned Bangla, install
-  **Tesseract with the `ben` traineddata** (Windows: Tesseract installer
-  with Bengali; Ubuntu: `tesseract-ocr-ben`); it is auto-detected and runs
-  as a `ben+eng` pass when the English OCR result is weak. Without it the
-  system still works (English OCR + Bangla digital-text extraction) and
-  `/health` reports `bangla_ocr_available: false`. Measured on synthetic
+  Bangla digits (০-৯) and টাকা/৳ → BDT. For scanned Bangla, **Tesseract
+  with the `ben` traineddata** runs as a `ben+eng` pass when the English
+  OCR result is weak; easy setup installs it automatically (see above),
+  and the backend auto-detects project-local `tessdata/` even when
+  started manually. Without it the system still works (English OCR +
+  Bangla digital-text extraction) and `/health` reports
+  `bangla_ocr: {available: false, reason: tesseract_not_installed |
+  ben_data_missing}`. Measured on synthetic
   Bangla scans: see `evaluation/bangla_ocr_report.json`
   (`evaluation/bangla_ocr_eval.py`). Latin invoice numbers on Bangla scans
   can be misread by ben+eng — flagged for review, never silently fixed.
@@ -211,7 +227,10 @@ uploads in `backend/uploads/` (`UPLOAD_DIR`). Schema, ERD and indexes:
 - **Export:** one click exports **all** documents (every status) to a
   single CSV (UTF-8 BOM for Excel/Bangla) or JSON, streamed row by row:
   all fields, line items, extra fields, validation errors, AI decision,
-  and the full `extracted_text`.
+  and the full `extracted_text`. Or tick rows (select-all-on-page
+  included; selection survives pagination/polling) and **Export
+  selected** — `GET /export?format=csv&ids=id1,id2`, max 5000 ids,
+  unknown ids ignored, empty/over-cap selection is a 400.
 - **Manual review popup:** clicking MANUAL REVIEW opens the original
   document beside the exact problem sections (missing/mismatch math/
   duplicate/cross-verify/low-confidence), editable in place; fixing and

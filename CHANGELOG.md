@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.5.0 — Selection export + Bangla OCR auto-setup (2026-12-30)
+- Selection export: tick rows (or select-all-on-page) and export only the
+  selected documents to CSV/JSON (`GET /export?ids=id1,id2`, max 5000 ids,
+  unknown ids ignored, empty/over-cap = 400). Selection survives
+  pagination/polling; Export all unchanged. Same columns incl.
+  extracted_text + UTF-8 BOM.
+- Bangla OCR auto-setup in the launcher: on Windows, START.bat installs
+  Tesseract via winget when missing (silent; one UAC prompt possible —
+  the package installs to Program Files, ships only eng+osd, no PATH),
+  then downloads ben+eng traineddata from the official tessdata repo
+  into project-local `tessdata/` (no admin) and passes
+  TESSERACT_CMD/TESSDATA_PREFIX to the backend, which also auto-detects
+  `tessdata/` itself. Any failure prints exact manual steps and startup
+  continues. Opt out: SKIP_BANGLA_OCR_INSTALL=1. Dashboard header and
+  /health now show the Bangla OCR reason (ready / ben data missing /
+  Tesseract not installed).
+
+## 1.4.1 — Dashboard detail panel fix (2026-12-30)
+- Detail/correction panel no longer disappears during batch processing:
+  it is keyed by document ID (fetched via GET /documents/{id}) instead of
+  being looked up in the latest-50 list page, and now sits above the
+  table with scroll-into-view on row click and a Close button.
+- List pagination: "Showing X of Y" + Load more (50/page); polling merges
+  the refreshed first page with already-loaded older rows, and typed
+  corrections are never reset by polling.
+
 ## 1.4.0 — Easy setup mode (2026-12-30)
 - One run after clone installs and starts everything: Windows
   double-click `START.bat`, Linux/Mac `./start.sh`, shared stdlib-only
