@@ -1,0 +1,8 @@
+# Optional scale-out / AI extras — NOT needed for the zero-hassle default
+# (SQLite + persistent DB queue + TF-IDF fallback). Install only the ones
+# you enable:
+#   pip install -r backend/requirements-optional.txt
+fastembed==0.10.0          # real semantic embeddings (EMBEDDINGS=auto)
+psycopg[binary]==3.2.9    # PostgreSQL via DATABASE_URL
+redis==7.1.0              # Redis/RQ queue profile (docker compose --profile scale)
+rq==2.6.1
