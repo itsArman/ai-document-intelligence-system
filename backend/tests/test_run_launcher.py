@@ -88,6 +88,9 @@ def test_download_traineddata_rejects_html_and_writes_atomically(tmp_path, monke
     assert run.download_traineddata("ben", tmp_path) is False
     assert not (tmp_path / "ben.traineddata").exists()
     payload = b"\x00" * 200_000
+    import hashlib
+
+    monkeypatch.setitem(run.TRAINEDDATA_SHA256, "ben", hashlib.sha256(payload).hexdigest())
     monkeypatch.setattr(run.urllib.request, "urlopen", lambda url, timeout=0: Resp(payload))
     assert run.download_traineddata("ben", tmp_path) is True
     assert (tmp_path / "ben.traineddata").stat().st_size == 200_000
