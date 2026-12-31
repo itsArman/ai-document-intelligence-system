@@ -115,7 +115,7 @@ def _columns(c, table: str) -> set:
                 (table,),
             )
         }
-    return {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+    return {r[1] for r in c.execute(f"PRAGMA table_info({table})")}  # nosec B608 - table is an internal literal, never user input
 
 
 def init_db() -> None:
@@ -223,7 +223,7 @@ def update_document(doc_id: str, **kw) -> None:
     kw["updated_at"] = _now()
     cols = ", ".join(f"{k}=?" for k in kw)
     with _lock, conn() as c:
-        cur = c.execute(f"UPDATE documents SET {cols} WHERE id=?", (*kw.values(), doc_id))
+        cur = c.execute(f"UPDATE documents SET {cols} WHERE id=?", (*kw.values(), doc_id))  # nosec B608 - column names allow-listed above, values parameterised
         # A worker finishing after the document was deleted (clear-all)
         # must not recreate it or leave orphan history behind.
         if cur.rowcount:
@@ -252,7 +252,7 @@ def documents_by_ids(ids: list[str]) -> list[dict]:
         for i in range(0, len(ids), 500):  # stay under SQLite variable limits
             chunk = ids[i : i + 500]
             marks = ",".join("?" * len(chunk))
-            for r in c.execute(f"SELECT * FROM documents WHERE id IN ({marks})", chunk):
+            for r in c.execute(f"SELECT * FROM documents WHERE id IN ({marks})", chunk):  # nosec B608 - marks are ? placeholders only, values parameterised
                 found[r["id"]] = _row(r)
     return [found[i] for i in ids if i in found]
 
@@ -286,7 +286,7 @@ def list_documents(
             "validation_errors, manual_review, error, processing_meta, created_at, updated_at"
         )
     )
-    sql = f"SELECT {cols} FROM documents"
+    sql = f"SELECT {cols} FROM documents"  # nosec B608 - cols is a fixed literal, filters parameterised
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
@@ -434,10 +434,10 @@ def delete_documents(ids: list[str]) -> list[dict]:
         for i in range(0, len(ids), 500):
             chunk = ids[i : i + 500]
             marks = ",".join("?" * len(chunk))
-            c.execute(f"DELETE FROM processing_history WHERE document_id IN ({marks})", chunk)
-            c.execute(f"DELETE FROM jobs WHERE document_id IN ({marks})", chunk)
-            c.execute(f"DELETE FROM page_cache WHERE document_id IN ({marks})", chunk)
-            c.execute(f"DELETE FROM documents WHERE id IN ({marks})", chunk)
+            c.execute(f"DELETE FROM processing_history WHERE document_id IN ({marks})", chunk)  # nosec B608 - ? placeholders only
+            c.execute(f"DELETE FROM jobs WHERE document_id IN ({marks})", chunk)  # nosec B608 - ? placeholders only
+            c.execute(f"DELETE FROM page_cache WHERE document_id IN ({marks})", chunk)  # nosec B608 - ? placeholders only
+            c.execute(f"DELETE FROM documents WHERE id IN ({marks})", chunk)  # nosec B608 - ? placeholders only
     return [
         {"id": d["id"], "filename": d["filename"], "parent_id": d.get("parent_id")} for d in deleted
     ]
@@ -474,7 +474,7 @@ def dynamic_field_names(ids: list[str] | None = None) -> list[str]:
                 chunk = ids[i : i + 500]
                 marks = ",".join("?" * len(chunk))
                 rows += c.execute(
-                    f"SELECT result_json FROM documents WHERE id IN ({marks})"
+                    f"SELECT result_json FROM documents WHERE id IN ({marks})"  # nosec B608 - ? placeholders only
                     " AND result_json IS NOT NULL",
                     chunk,
                 ).fetchall()

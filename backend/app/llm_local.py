@@ -106,7 +106,7 @@ def status(force: bool = False) -> dict:
     if mode() != "off":
         try:
             req = urllib.request.Request(_host() + "/api/tags", method="GET")
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
+            with urllib.request.urlopen(req, timeout=1.5) as resp:  # nosec B310 - scheme checked in _host()
                 tags = json.loads(resp.read().decode() or "{}")
             names = [m.get("name", "") for m in tags.get("models", [])]
             result["reachable"] = True
@@ -139,9 +139,12 @@ def model_name() -> str:
 
 
 def _host() -> str:
-    return (os.getenv("OLLAMA_HOST") or os.getenv("OLLAMA_URL") or "http://127.0.0.1:11434").rstrip(
+    host = (os.getenv("OLLAMA_HOST") or os.getenv("OLLAMA_URL") or "http://127.0.0.1:11434").rstrip(
         "/"
     )
+    if not host.startswith(("http://", "https://")):  # operator-configured; block file:/ etc.
+        return "http://127.0.0.1:11434"
+    return host
 
 
 def build_prompt(text: str, fields: list[str]) -> str:
@@ -165,7 +168,7 @@ def _urllib_transport(url: str, payload: dict, timeout: float) -> dict:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - scheme checked in _host()
         return json.loads(resp.read().decode() or "{}")
 
 
