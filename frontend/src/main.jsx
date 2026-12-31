@@ -9,19 +9,22 @@ const headers = (extra = {}) => {
   return key ? { ...extra, 'X-API-Key': key } : { ...extra }
 }
 
-async function api(path, options = {}) {
+async function api(path, options = {}, retried = false) {
   const res = await fetch('/api' + path, { ...options, headers: headers(options.headers) })
   const data = await res.json().catch(() => ({}))
-  if (res.status === 401) {
+  if (res.status === 401 && !retried) {
+    // Single prompt + single retry only: a wrong key must never loop.
     const key = window.prompt('This deployment requires an API key:')
     if (key) {
       sessionStorage.setItem('docintel_api_key', key)
-      return api(path, options)
+      return api(path, options, true)
     }
   }
   if (!res.ok) {
+    if (res.status === 401) sessionStorage.removeItem('docintel_api_key')
     const detail = data.detail || {}
-    throw new Error(detail.message || detail || `Request failed (${res.status})`)
+    throw new Error(detail.message || (typeof detail === 'string' ? detail : '')
+      || `Request failed (${res.status})`)
   }
   return data
 }
@@ -182,7 +185,8 @@ function ReviewModal({ doc, onClose, onSaved, onNext, hasNext }) {
   }
   const closeRef = useRef(null)
   const ext = (doc.filename.split('.').pop() || '').toLowerCase()
-  const isImage = ['jpg', 'jpeg', 'png', 'tiff', 'tif'].includes(ext)
+  const isImage = ['jpg', 'jpeg', 'png'].includes(ext)
+  const isTiff = ['tiff', 'tif'].includes(ext)  // browsers cannot render TIFF in <img>
   const errors = doc.errors || []
   const lowConf = FIELDS.filter(f => {
     const c = doc.result?._field_meta?.[f]?.confidence
@@ -210,11 +214,21 @@ function ReviewModal({ doc, onClose, onSaved, onNext, hasNext }) {
   const save = async () => {
     setSaving(true); setMsg('')
     try {
-      let updated = doc
+      // Validate every numeric edit first: 'abc' must never become
+      // NaN -> JSON null and silently clear the field (and no partial save).
+      const edits = []
       for (const f of problemFields) {
         const raw = values[f]
         if (raw === undefined || raw === '' || String(raw) === String(doc.result?.[f] ?? '')) continue
-        const value = NUMERIC.includes(f) ? parseFloat(raw) : raw
+        const value = NUMERIC.includes(f) ? Number(String(raw).trim()) : raw
+        if (NUMERIC.includes(f) && !Number.isFinite(value)) {
+          setMsg(`"${raw}" is not a valid number for ${f} — nothing saved.`)
+          return
+        }
+        edits.push([f, value])
+      }
+      let updated = doc
+      for (const [f, value] of edits) {
         updated = await api(`/documents/${doc.id}/correct`, {
           method: 'PATCH', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ field: f, value }),
@@ -248,7 +262,14 @@ function ReviewModal({ doc, onClose, onSaved, onNext, hasNext }) {
                      title="Click to zoom" />
               : ext === 'pdf' && previewUrl
                 ? <iframe src={previewUrl} title={`Original ${doc.filename}`} />
-                : <pre>{doc.extracted_text || '(no preview — download via export)'}</pre>}
+                : <>
+                    {isTiff && previewUrl && (
+                      <p><a href={previewUrl} download={doc.filename}>
+                        Download original TIFF</a>{' '}
+                        <span className="muted">(browsers cannot preview TIFF inline;
+                        extracted text below)</span></p>)}
+                    <pre>{doc.extracted_text || '(no preview — download via export)'}</pre>
+                  </>}
           </div>
           <div>
             <h3>Sections to review</h3>
@@ -332,6 +353,13 @@ function App() {
   const [drag, setDrag] = useState(false)
   const [error, setError] = useState('')
   const [searching, setSearching] = useState(false)
+  const [searchMeta, setSearchMeta] = useState(null)
+  const [searchScores, setSearchScores] = useState({})
+  const [filterCurrency, setFilterCurrency] = useState('')
+  const [filterMinTotal, setFilterMinTotal] = useState('')
+  const [filterMaxTotal, setFilterMaxTotal] = useState('')
+  const [filterDateFrom, setFilterDateFrom] = useState('')
+  const [filterDateTo, setFilterDateTo] = useState('')
   const [reviewId, setReviewId] = useState(null)
   const [checked, setChecked] = useState(() => new Set())
   const [confirmClear, setConfirmClear] = useState(false)
@@ -342,6 +370,10 @@ function App() {
   const fileRef = useRef(null)
   const detailRef = useRef(null)
   const filterKeyRef = useRef('')
+  const searchingRef = useRef(false)
+  const selectedIdRef = useRef(null)
+  const updateSearching = v => { searchingRef.current = v; setSearching(v) }
+  const changeSelectedId = id => { selectedIdRef.current = id; setSelectedId(id) }
 
   // Detail panel is keyed by ID, independent of the list page: polling or
   // new uploads pushing the document out of the latest 50 must never make
@@ -349,6 +381,13 @@ function App() {
   const selected = selectedDoc && selectedDoc.id === selectedId ? selectedDoc : null
 
   const load = useCallback(async () => {
+    if (searchingRef.current) {
+      // Polling/refresh while search results are shown: update stats only,
+      // never replace the result list the user is looking at.
+      try { setStats(await api('/stats')) } catch { /* keep last stats */ }
+      setLoading(false)
+      return
+    }
     try {
       const params = new URLSearchParams({ limit: String(PAGE_SIZE) })
       if (statusFilter) params.set('status', statusFilter)
@@ -384,7 +423,8 @@ function App() {
     try {
       const [doc, hist] = await Promise.all([
         api(`/documents/${id}`), api(`/documents/${id}/history`)])
-      setSelectedDoc(prev => (prev && prev.id === id ? doc : prev))
+      if (selectedIdRef.current !== id) return  // user moved on; drop stale reply
+      setSelectedDoc(doc)
       setHistory(hist.history)
     } catch { /* keep last fetched copy; panel must not vanish on a poll hiccup */ }
   }, [])
@@ -400,7 +440,7 @@ function App() {
   }, [selected, refreshSelected])
 
   const selectDoc = d => {
-    setSelectedId(d.id)
+    changeSelectedId(d.id)
     setSelectedDoc(d)
     setEdit({})
     requestAnimationFrame(() =>
@@ -432,7 +472,7 @@ function App() {
       const fd = new FormData()
       files.forEach(f => fd.append('files', f))
       await api('/documents/upload', { method: 'POST', body: fd })
-      setSearching(false)
+      updateSearching(false); setSearchMeta(null); setSearchScores({})
       await load()
     } catch (e) {
       setError(e.message)
@@ -443,11 +483,36 @@ function App() {
   }
 
   const search = async () => {
-    if (!query.trim()) return
+    const filters = {
+      currency: filterCurrency.trim().toUpperCase(),
+      min_total: filterMinTotal.trim(), max_total: filterMaxTotal.trim(),
+      date_from: filterDateFrom, date_to: filterDateTo,
+    }
+    const active = Object.entries(filters).filter(([, v]) => v !== '')
+    if (!query.trim() && !active.length) return
+    for (const k of ['min_total', 'max_total']) {
+      if (filters[k] && !Number.isFinite(Number(filters[k]))) {
+        setError(`${k.replace('_', ' ')} must be a number.`); return
+      }
+    }
+    if (filters.min_total && filters.max_total
+        && Number(filters.min_total) > Number(filters.max_total)) {
+      setError('Min total must not exceed max total.'); return
+    }
+    if (filters.date_from && filters.date_to && filters.date_from > filters.date_to) {
+      setError('Date from must not be after date to.'); return
+    }
     try {
-      const r = await api(`/search?q=${encodeURIComponent(query)}&mode=${mode}`)
+      const params = new URLSearchParams({ mode })
+      if (query.trim()) params.set('q', query.trim())
+      active.forEach(([k, v]) => params.set(k, v))
+      const r = await api(`/search?${params}`)
       setDocs(r.results.map(x => x.document))
-      setSearching(true)
+      setSearchScores(Object.fromEntries(
+        r.results.map(x => [x.document.id, x.score ?? null])))
+      setSearchMeta({ mode: r.mode || mode, note: r.note || '',
+                      embeddingModel: r.embedding_model || '' })
+      updateSearching(true)
       setError('')
     } catch (e) { setError(e.message) }
   }
@@ -455,12 +520,17 @@ function App() {
   const correct = async field => {
     const raw = edit[field]
     if (raw === undefined || raw === '') return
-    const value = NUMERIC.includes(field) ? parseFloat(raw) : raw
+    const value = NUMERIC.includes(field) ? Number(String(raw).trim()) : raw
+    if (NUMERIC.includes(field) && !Number.isFinite(value)) {
+      setError(`"${raw}" is not a valid number for ${field} — nothing saved.`)
+      return
+    }
     try {
-      await api(`/documents/${selected.id}/correct`, {
+      const updated = await api(`/documents/${selected.id}/correct`, {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ field, value }),
       })
+      if (updated?.id) setDocs(prev => prev.map(d => (d.id === updated.id ? updated : d)))
       setEdit({ ...edit, [field]: '' })
       await Promise.all([load(), refreshSelected(selected.id)])
     } catch (e) { setError(e.message) }
@@ -468,10 +538,11 @@ function App() {
 
   const patchField = async (field, value, action = 'set') => {
     try {
-      await api(`/documents/${selected.id}/correct`, {
+      const updated = await api(`/documents/${selected.id}/correct`, {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ field, value, action }),
       })
+      if (updated?.id) setDocs(prev => prev.map(d => (d.id === updated.id ? updated : d)))
       await Promise.all([load(), refreshSelected(selected.id)])
     } catch (e) { setError(e.message) }
   }
@@ -484,8 +555,9 @@ function App() {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids: [...checked] }),
       })
+      setDocs(prev => prev.filter(d => !checked.has(d.id)))
       setChecked(new Set())
-      if (selectedId && checked.has(selectedId)) setSelectedId(null)
+      if (selectedId && checked.has(selectedId)) changeSelectedId(null)
       await load()
     } catch (e) { setError(e.message) }
   }
@@ -497,7 +569,7 @@ function App() {
         body: JSON.stringify({ confirm: true }),
       })
       setConfirmClear(false); setClearText('')
-      setChecked(new Set()); setSelectedId(null); setDocs([]); setTotal(0)
+      setChecked(new Set()); changeSelectedId(null); setDocs([]); setTotal(0)
       await load()
     } catch (e) { setError(e.message) }
   }
@@ -633,13 +705,28 @@ function App() {
             <option value="semantic">Semantic</option>
           </select></label>
           <button onClick={search}>Search</button>
+          <label>Currency <input value={filterCurrency} size={5} placeholder="BDT"
+            onChange={e => setFilterCurrency(e.target.value)}
+            onKeyDown={e => e.key === 'Enter' && search()} /></label>
+          <label>Min total <input type="number" step="any" value={filterMinTotal}
+            style={{ width: '7rem' }} onChange={e => setFilterMinTotal(e.target.value)}
+            onKeyDown={e => e.key === 'Enter' && search()} /></label>
+          <label>Max total <input type="number" step="any" value={filterMaxTotal}
+            style={{ width: '7rem' }} onChange={e => setFilterMaxTotal(e.target.value)}
+            onKeyDown={e => e.key === 'Enter' && search()} /></label>
+          <label>Invoice date from <input type="date" value={filterDateFrom}
+            onChange={e => setFilterDateFrom(e.target.value)} /></label>
+          <label>to <input type="date" value={filterDateTo}
+            onChange={e => setFilterDateTo(e.target.value)} /></label>
           <label>Status <select value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
             <option value="">All</option><option>queued</option><option>processing</option>
             <option>completed</option><option>failed</option><option>quarantined</option>
           </select></label>
           <label><input type="checkbox" checked={reviewOnly}
             onChange={e => setReviewOnly(e.target.checked)} /> Manual review only</label>
-          <button className="secondary" onClick={() => { setSearching(false); load() }}>Show all</button>
+          <button className="secondary" onClick={() => {
+            updateSearching(false); setSearchMeta(null); setSearchScores({}); load()
+          }}>Show all</button>
           <button className="secondary" onClick={() => exportResults('csv')}>Export all CSV</button>
           <button className="secondary" onClick={() => exportResults('json')}>Export all JSON</button>
           <button className="secondary" disabled={checked.size === 0}
@@ -657,7 +744,15 @@ function App() {
             onClick={() => setConfirmClear(true)}>
             Clear all records ({stats?.total ?? 0})</button>
         </div>
-        {searching && <p className="muted">{docs.length} search result(s)</p>}
+        {searching && (
+          <p className="muted">{docs.length} search result(s){' '}
+            {searchMeta && <span className="badge b-ai">{
+              searchMeta.mode === 'semantic_embeddings'
+                ? `Semantic · embeddings${searchMeta.embeddingModel ? ` (${searchMeta.embeddingModel})` : ''}`
+                : searchMeta.mode === 'semantic_tfidf'
+                  ? 'Semantic · TF-IDF fallback (lexical, not embeddings)'
+                  : 'Keyword'}</span>}
+            {searchMeta?.note && <> {searchMeta.note}</>}</p>)}
       </section>
 
       {selected && (
@@ -666,7 +761,11 @@ function App() {
             {(selected.part_total ?? 1) > 1 &&
               <span className="muted"> (part {selected.part_index}/{selected.part_total})</span>}
             {' '}<Badge status={selected.status} />{' '}
-            <button className="secondary" onClick={() => setSelectedId(null)}>Close</button>
+            {(selected.status === 'failed' || selected.meta?.failed_pages?.length > 0
+              || (selected.errors || []).some(e => e.code === 'PAGES_FAILED')) && (
+              <><button className="secondary"
+                onClick={e => reprocess(e, selected.id)}>Reprocess</button>{' '}</>)}
+            <button className="secondary" onClick={() => changeSelectedId(null)}>Close</button>
             {selected.manual_review && <> <span className="badge b-review">MANUAL_REVIEW_REQUIRED</span></>}</h2>
           {selected.meta && <p className="muted">
             {selected.meta.method}
@@ -768,6 +867,7 @@ function App() {
               checked={allPageChecked} onChange={togglePage}
               aria-label="Select all documents on this page" /></th>
               <th>File</th><th>Status</th><th>Invoice</th>
+              {searching && <th>Score</th>}
               <th className="hide">Supplier</th><th>Total</th><th>Review</th><th></th></tr></thead>
             <tbody>{docs.map(d => (
               <tr key={d.id} tabIndex={0} className={d.id === selectedId ? 'selected' : ''}
@@ -787,6 +887,8 @@ function App() {
                       {d.meta.failed_pages?.length
                         ? ` · failed: ${d.meta.failed_pages.join(',')}` : ''}</div>}</td>
                 <td>{d.result?.invoice_number ?? '—'}</td>
+                {searching && <td>{searchScores[d.id] != null
+                  ? Number(searchScores[d.id]).toFixed(4) : '—'}</td>}
                 <td className="hide">{d.result?.supplier_name ?? '—'}</td>
                 <td>{d.result?.total ?? '—'} {d.result?.currency ?? ''}</td>
                 <td>{d.manual_review && <button className="badge b-review"
@@ -794,7 +896,8 @@ function App() {
                 <td>{d.manual_review &&
                   <button className="secondary"
                     onClick={e => { e.stopPropagation(); setReviewId(d.id) }}>Review</button>}
-                  {d.status === 'failed' &&
+                  {(d.status === 'failed' || d.meta?.failed_pages?.length > 0
+                    || (d.errors || []).some(e => e.code === 'PAGES_FAILED')) &&
                   <button className="secondary" onClick={e => reprocess(e, d.id)}>Reprocess</button>}</td>
               </tr>))}</tbody>
           </table>)}
@@ -826,10 +929,15 @@ function App() {
         </div>)}
 
       {reviewDoc && (
-        <ReviewModal key={reviewDoc.id + ':' + (reviewDoc.errors?.length || 0)} doc={reviewDoc} onClose={() => setReviewId(null)}
+        <ReviewModal key={reviewDoc.id + ':' + (reviewDoc.errors?.length || 0)
+            + ':' + (reviewDoc.updated_at || '')}
+          doc={reviewDoc} onClose={() => setReviewId(null)}
           hasNext={reviewDocs.some(d => d.id !== reviewDoc.id)}
           onNext={nextReview}
-          onSaved={async () => { await load() }} />)}
+          onSaved={async updated => {
+            if (updated?.id === reviewId) setReviewFull(updated)
+            await load()
+          }} />)}
     </div>
   )
 }
