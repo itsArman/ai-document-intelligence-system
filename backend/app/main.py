@@ -36,7 +36,7 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import db, embeddings, llm_local
@@ -103,7 +103,7 @@ async def _lifespan(_app):
 app = FastAPI(
     lifespan=_lifespan,
     title="Document Intelligence API",
-    version="2.2.2",  # synced with CHANGELOG.md (DOC-01)
+    version="2.2.3",  # synced with CHANGELOG.md (DOC-01)
     description="Upload invoices (PDF/JPG/PNG/TIFF/XLSX/XLS/CSV), extract "
     "structured fields, validate, search and correct. Missing "
     "fields are null, never invented; uncertain records are "
@@ -1303,6 +1303,64 @@ EXPORT_FIELDS = [
     "payment_terms",
 ]
 
+# Export column order: the invoice columns a human scans first, then the
+# remaining invoice fields, dynamic fields, document metadata, and the
+# wide free-text columns last (extracted_text very last) so a spreadsheet
+# opens on the useful data instead of ids and a wall of OCR text.
+EXPORT_CORE_COLUMNS = [
+    "invoice_number",
+    "invoice_date",
+    "supplier_name",
+    "customer_name",
+    "subtotal",
+    "tax",
+    "total",
+    "currency",
+    "item_names",
+]
+EXPORT_META_COLUMNS = [
+    "filename",
+    "status",
+    "manual_review",
+    "error",
+    "part_index",
+    "part_total",
+    "parent_document_id",
+    "document_id",
+    "ai_routing",
+    "ai_probability",
+    "ai_agreement",
+    "ai_document_type",
+]
+EXPORT_WIDE_COLUMNS = [
+    "validation_errors",
+    "fields",
+    "line_items",
+    "extra_fields",
+    "extracted_text",
+]
+EXPORT_MONEY_COLUMNS = {
+    "subtotal",
+    "tax",
+    "discount",
+    "shipping_charge",
+    "total",
+    "amount_paid",
+    "balance_due",
+}
+EXPORT_DATE_COLUMNS = {"invoice_date", "due_date"}
+
+
+def _export_columns(dynamic_names: list[str] | None = None) -> list[str]:
+    rest = [f for f in EXPORT_FIELDS if f not in EXPORT_CORE_COLUMNS]
+    return (
+        EXPORT_CORE_COLUMNS
+        + rest
+        + list(dynamic_names or [])
+        + EXPORT_META_COLUMNS
+        + EXPORT_WIDE_COLUMNS
+    )
+
 
 def _export_row(d: dict, dynamic_names: list[str] | None = None) -> dict:
     r = d.get("result") or {}
@@ -1336,7 +1394,129 @@ def _export_row(d: dict, dynamic_names: list[str] | None = None) -> dict:
     row["ai_agreement"] = (ai.get("routing") or {}).get("agreement")
     row["ai_document_type"] = (ai.get("document_type") or {}).get("value")
     row["extracted_text"] = d.get("extracted_text") or ""
-    return row
+    return {col: row.get(col) for col in _export_columns(dynamic_names)}
+
+
+def _csv_row(row: dict) -> dict:
+    """CSV-only view: flatten extracted_text newlines to " | " so Excel
+    does not blow the row height up to fit the whole OCR text. JSON and
+    XLSX keep the full multiline value."""
+    out = dict(row)
+    text = out.get("extracted_text") or ""
+    out["extracted_text"] = " | ".join(
+        part.strip() for part in re.split(r"\r\n|\r|\n", str(text)) if part.strip()
+    )
+    return out
+
+
+_XLSX_WIDTHS = {
+    "invoice_number": 18,
+    "invoice_date": 13,
+    "due_date": 13,
+    "po_number": 14,
+    "supplier_name": 26,
+    "customer_name": 26,
+    "supplier_address": 30,
+    "customer_address": 30,
+    "supplier_phone": 16,
+    "supplier_email": 24,
+    "tax_id": 16,
+    "subtotal": 14,
+    "tax": 12,
+    "discount": 12,
+    "shipping_charge": 14,
+    "total": 14,
+    "amount_paid": 14,
+    "balance_due": 14,
+    "currency": 10,
+    "payment_terms": 16,
+    "item_names": 36,
+    "filename": 30,
+    "status": 13,
+    "manual_review": 14,
+    "error": 30,
+    "part_index": 10,
+    "part_total": 10,
+    "parent_document_id": 20,
+    "document_id": 20,
+    "ai_routing": 16,
+    "ai_probability": 13,
+    "ai_agreement": 13,
+    "ai_document_type": 16,
+    "validation_errors": 34,
+    "fields": 50,
+    "line_items": 50,
+    "extra_fields": 40,
+    "extracted_text": 70,
+}
+_XLSX_STATUS_FILLS = {
+    "completed": "D9EAD3",
+    "failed": "F4CCCC",
+    "quarantined": "FCE5CD",
+    "processing": "FFF2CC",
+    "queued": "D9E2F3",
+}
+
+
+def _xlsx_bytes(rows: list[dict], columns: list[str]) -> bytes:
+    """Formatted Excel export: styled/frozen/filterable header, sensible
+    widths, fixed row height, real numbers/dates, review highlighting.
+    Wide text columns keep the full value with wrap OFF so the sheet
+    stays scannable (full text visible in the formula bar)."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Invoices"
+    header_fill = PatternFill("solid", fgColor="1F4E79")
+    header_font = Font(bold=True, color="FFFFFF", size=11)
+    review_fill = PatternFill("solid", fgColor="FCE5CD")
+    no_wrap = Alignment(wrap_text=False, vertical="center")
+    ws.append([col.replace("_", " ").title() for col in columns])
+    ws.row_dimensions[1].height = 22
+    for cell in ws[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(wrap_text=False, vertical="center", horizontal="center")
+    for idx, col in enumerate(columns, start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = _XLSX_WIDTHS.get(col, 20)
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(columns))}{len(rows) + 1}"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    for row in rows:
+        values = []
+        for col in columns:
+            value = row.get(col)
+            if col in EXPORT_DATE_COLUMNS and isinstance(value, str) and value:
+                try:
+                    value = date.fromisoformat(value[:10])
+                except ValueError:
+                    pass
+            elif isinstance(value, str):
+                value = csv_safe_row({col: value})[col]
+            values.append(value)
+        ws.append(values)
+        cells = ws[ws.max_row]
+        ws.row_dimensions[ws.max_row].height = 18
+        review = bool(row.get("manual_review"))
+        for col, cell in zip(columns, cells, strict=True):
+            cell.alignment = no_wrap
+            if col in EXPORT_MONEY_COLUMNS and isinstance(cell.value, (int, float)):
+                cell.number_format = "#,##0.00"
+            elif col in EXPORT_DATE_COLUMNS and isinstance(cell.value, date):
+                cell.number_format = "yyyy-mm-dd"
+            elif col == "ai_probability" and isinstance(cell.value, (int, float)):
+                cell.number_format = "0.000"
+            if col == "status" and str(cell.value) in _XLSX_STATUS_FILLS:
+                cell.fill = PatternFill("solid", fgColor=_XLSX_STATUS_FILLS[str(cell.value)])
+            elif col == "manual_review" and review:
+                cell.fill = review_fill
+                cell.font = Font(bold=True, color="7F6000")
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
 
 
 MAX_EXPORT_IDS = 5000
@@ -1361,11 +1541,11 @@ def _parse_export_ids(ids: str | None) -> list[str] | None:
 @app.get(
     "/export",
     tags=["documents"],
-    summary="Export documents as JSON or CSV, streamed: all, or only ?ids=id1,id2",
+    summary="Export documents as XLSX, JSON or CSV: all, or only ?ids=id1,id2",
 )
 def export(
     request: Request,
-    format: str = Query("json", pattern="^(json|csv)$"),
+    format: str = Query("json", pattern="^(json|csv|xlsx)$"),
     ids: str | None = Query(None, description="Comma-separated document ids; omit for all"),
 ):
     selected = _parse_export_ids(ids)
@@ -1379,6 +1559,20 @@ def export(
     if format == "json":
         rows = [_export_row(d, dynamic_names) for d in docs]
         return {"count": len(rows), "results": rows}
+    if format == "xlsx":
+        rows = [_export_row(d, dynamic_names) for d in docs]
+        return Response(
+            content=_xlsx_bytes(rows, _export_columns(dynamic_names)),
+            media_type=("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+            headers={
+                "Content-Disposition": "attachment; filename="
+                + (
+                    "invoice-results-selected.xlsx"
+                    if selected is not None
+                    else "invoice-results.xlsx"
+                )
+            },
+        )
 
     def stream():
         buf = io.StringIO()
@@ -1389,7 +1583,7 @@ def export(
             if writer is None:
                 writer = csv.DictWriter(buf, fieldnames=list(row.keys()))
                 writer.writeheader()
-            writer.writerow(csv_safe_row(row))
+            writer.writerow(csv_safe_row(_csv_row(row)))
             yield buf.getvalue()
             buf.seek(0)
             buf.truncate(0)
