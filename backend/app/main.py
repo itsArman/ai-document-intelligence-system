@@ -406,7 +406,16 @@ def _sync_counterparts(doc_id: str, result: dict, group: str, ext: str, others: 
             other_group,
             [{"id": doc_id, "result": result, "file_type": ext, "filename": None}],
         )
-        if ext and (other.get("file_type") or "").lower() == ext:
+        # NEW-BUG-01: same file type alone is not a duplicate — stale
+        # counterparts (invoice number corrected away) must be cleared,
+        # not re-flagged. Only a matching normalised number duplicates.
+        number = _norm_invoice_number(result.get("invoice_number"))
+        if (
+            ext
+            and number
+            and (other.get("file_type") or "").lower() == ext
+            and _norm_invoice_number(other_result.get("invoice_number")) == number
+        ):
             fresh.append(
                 {
                     "code": "DUPLICATE_INVOICE",
@@ -677,9 +686,22 @@ def _worker_loop(name: str) -> None:
 _workers_started = False
 
 
+def _workers_enabled() -> bool:
+    """NEW-BUG-05: local DB-queue workers run by default, but NOT when
+    QUEUE_BACKEND=rq — the RQ worker process owns processing then, and
+    API-side DB workers would compete for the fallback queue / waste
+    threads. Explicit override: ENABLE_WORKERS=1 forces them on even
+    under rq; DISABLE_WORKERS=1 (rq_worker.py) always wins."""
+    if os.getenv("DISABLE_WORKERS", "") == "1":
+        return False
+    if os.getenv("ENABLE_WORKERS", "") == "1":
+        return True
+    return os.getenv("QUEUE_BACKEND", "db").lower() != "rq"
+
+
 def start_workers() -> None:
     global _workers_started
-    if _workers_started:
+    if _workers_started or not _workers_enabled():
         return
     _workers_started = True
     recovered = db.recover_jobs()
@@ -696,8 +718,9 @@ def start_workers() -> None:
 
 # Start at import too: TestClient without a context manager never fires
 # startup, and queued jobs must still run. Daemon threads, DB-claimed.
-if os.getenv("DISABLE_WORKERS", "") != "1":
-    start_workers()
+# _workers_enabled() gates this (and the lifespan call): no local
+# workers under QUEUE_BACKEND=rq unless ENABLE_WORKERS=1.
+start_workers()
 
 
 def enqueue(doc_id: str) -> None:

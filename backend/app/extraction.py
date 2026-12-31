@@ -2,7 +2,8 @@
 formats, currency symbols and OCR-tolerant money parsing.
 
 Missing values stay None — never invented. Optional free local LLM
-fallback (Ollama, guarded/grounded, disabled by default, no paid API or
+fallback (Ollama, guarded/grounded, auto-detected by default —
+``LLM_MODE=auto``; ``LLM_MODE=off`` disables — no paid API or
 key — see llm_local.py).
 """
 
@@ -60,15 +61,18 @@ _NEXT_LABEL = (
 )
 
 
-def _num(s):
+def _num(s, places=2):
     """Parse a money/number string; None if unparseable. Never guesses.
 
     Locale-aware: the rightmost separator decides. ``1.234,56`` and
     ``1234,56`` / ``150,50`` are European decimal-comma amounts,
     ``1,234.56`` / ``1,00,000.00`` are grouped, ``150.5`` / ``10.125``
-    keep 1-3 decimal places. Money math is Decimal ROUND_HALF_UP to
-    2 places. bool / NaN / Infinity are rejected, never coerced.
+    keep 1-3 decimal places. Math is Decimal ROUND_HALF_UP to
+    ``places`` (NEW-BUG-04: totals/amounts 2, unit_price/quantity 4 so
+    a 10.125 unit price is preserved, not rounded to 10.13 before the
+    qty x price check). bool / NaN / Infinity are rejected, never coerced.
     """
+    quantum = Decimal(1).scaleb(-places)
     if s is None or isinstance(s, bool):
         return None
     if isinstance(s, (int, float, Decimal)):
@@ -80,7 +84,7 @@ def _num(s):
             return None
         if not dec.is_finite():
             return None
-        return float(dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        return float(dec.quantize(quantum, rounding=ROUND_HALF_UP))
     t = str(s).strip()
     t = re.sub(r"(?i)^(৳|tk\.?|bdt|\$|usd|€|eur|£|gbp|₹|inr)\s*", "", t)
     t = t.replace("\u00a0", "").replace(" ", "")
@@ -119,7 +123,7 @@ def _num(s):
         dec = Decimal(sign + t)
     except InvalidOperation:
         return None
-    return float(dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    return float(dec.quantize(quantum, rounding=ROUND_HALF_UP))
 
 
 def _field(value, confidence, source):
@@ -448,6 +452,10 @@ def extract_line_items(text: str, allow_negative: bool = False) -> list[dict]:
     seen = set()
 
     def add(desc, qty, price, amt):
+        # NEW-BUG-04: qty/unit_price keep 4 places, amount is money (2).
+        qty = _num(qty, places=4) if qty is not None else None
+        price = _num(price, places=4) if price is not None else None
+        amt = _num(amt) if amt is not None else None
         desc = re.sub(r"\s+", " ", str(desc)).strip(" ,|:-")
         desc = re.sub(r"(?i)^(usd|eur|gbp|bdt|inr|currency)\s+", "", desc)
         desc = re.sub(r"^\d{1,3}\s*[.)]\s*", "", desc)
@@ -517,7 +525,7 @@ def extract_line_items(text: str, allow_negative: bool = False) -> list[dict]:
         )
         if merged:
             for m in merged:
-                add(m.group(1), _num(m.group(2)), _num(m.group(3)), _num(m.group(4)))
+                add(m.group(1), _num(m.group(2), 4), _num(m.group(3), 4), _num(m.group(4), 4))
             continue
         merged = list(
             re.finditer(
@@ -529,7 +537,7 @@ def extract_line_items(text: str, allow_negative: bool = False) -> list[dict]:
         )
         if merged:
             for m in merged:
-                add(m.group(1), _num(m.group(2)), _num(m.group(3)), _num(m.group(4)))
+                add(m.group(1), _num(m.group(2), 4), _num(m.group(3), 4), _num(m.group(4), 4))
             continue
         # Pipe / spreadsheet row: name, then numeric cells ("-" = absent,
         # emitted by the spreadsheet pipeline to keep column positions).
@@ -540,7 +548,7 @@ def extract_line_items(text: str, allow_negative: bool = False) -> list[dict]:
         if len(parts) >= 2 and re.search(r"[A-Za-z\u0980-\u09FF]", parts[0]):
             cells = parts[1:]
             if all(c == "-" or _num(c) is not None for c in cells):
-                nums = [_num(c) for c in cells]
+                nums = [_num(c, 4) for c in cells]
                 if len(nums) >= 3:
                     if add(parts[0], nums[-3], nums[-2], nums[-1]):
                         continue
@@ -559,7 +567,7 @@ def extract_line_items(text: str, allow_negative: bool = False) -> list[dict]:
             line,
             re.IGNORECASE,
         )
-        if m and add(m.group(1), _num(m.group(2)), _num(m.group(3)), _num(m.group(4))):
+        if m and add(m.group(1), _num(m.group(2), 4), _num(m.group(3), 4), _num(m.group(4), 4)):
             continue
         # Plain table row: name + trailing numeric columns separated by
         # spaces/tabs/OCR separator runs. Three columns anywhere; two or
@@ -572,7 +580,7 @@ def extract_line_items(text: str, allow_negative: bool = False) -> list[dict]:
             line,
         )
         if m:
-            nums = [_num(g) for g in m.groups()[1:] if g is not None]
+            nums = [_num(g, 4) for g in m.groups()[1:] if g is not None]
             if all(n is not None for n in nums):
                 if len(nums) == 3:
                     add(m.group(1), nums[0], nums[1], nums[2])

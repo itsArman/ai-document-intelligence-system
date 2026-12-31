@@ -1009,15 +1009,22 @@ def _emit_sheet_item(lines, cells, name_col, item_cols) -> bool:
         return False
     vals = {}
     for idx, kind in item_cols.items():
-        vals[kind] = _num(cells[idx]) if idx < len(cells) else None
+        # NEW-BUG-04: quantity/unit_price keep 4 places, amount 2.
+        places = 4 if kind in ("quantity", "unit_price") else 2
+        vals[kind] = _num(cells[idx], places) if idx < len(cells) else None
     if vals.get("amount") is None and vals.get("quantity") and vals.get("unit_price"):
-        vals["amount"] = round(vals["quantity"] * vals["unit_price"], 2)
+        vals["amount"] = _num(vals["quantity"] * vals["unit_price"])
     if vals.get("amount") is None:
         return False
-    fmt = lambda v: "-" if v is None else f"{v:g}"  # noqa: E731
+
+    def fmt(v, places):
+        if v is None:
+            return "-"
+        return f"{v:.{places}f}".rstrip("0").rstrip(".") or "0"
+
     lines.append(
-        f"{name} | {fmt(vals.get('quantity'))} | "
-        f"{fmt(vals.get('unit_price'))} | {fmt(vals.get('amount'))}"
+        f"{name} | {fmt(vals.get('quantity'), 4)} | "
+        f"{fmt(vals.get('unit_price'), 4)} | {fmt(vals.get('amount'), 2)}"
     )
     return True
 
@@ -1066,17 +1073,17 @@ def _decode_csv(data: bytes) -> tuple[str, str]:
 
 def _csv_delimiter(text: str) -> str:
     """Sniff , ; tab | — European Excel exports use ; with comma decimals."""
-    import csv as _csv
 
-    sample = "\n".join(ln for ln in text.splitlines()[:20] if ln.strip())
-    if not sample:
+    lines = [ln for ln in text.splitlines()[:50] if ln.strip()]
+    if not lines:
         return ","
-    try:
-        return _csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
-    except _csv.Error:
-        counts = {d: sum(ln.count(d) for ln in sample.splitlines()) for d in ",;\t|"}
-        best = max(counts, key=counts.get)
-        return best if counts[best] else ","
+    # Score by lines split (not raw count): pipe-separated line-item rows
+    # inside a comma CSV must not hijack the delimiter (csv.Sniffer did,
+    # leaving "Label,value" rows unsplit and fields null). Tie-break
+    # prefers comma, then semicolon/tab, pipe last.
+    scores = {d: sum(1 for ln in lines if d in ln) for d in ",;\t|"}
+    best = max(",;\t|", key=lambda d: scores[d])
+    return best if scores[best] else ","
 
 
 def _check_sheet_caps(sheet_count: int, rows: int, cols: int) -> None:
@@ -1353,9 +1360,39 @@ def _guard_xlsx(data: bytes) -> None:
         raise ProcessingError(f"CORRUPTED_SPREADSHEET: not a valid xlsx zip ({e})") from e
 
 
+def _ole_storage_entry(name: str) -> bytes:
+    """Exact OLE directory-entry prefix for a storage named ``name``:
+    UTF-16LE name in the fixed 64-byte name field (NUL-terminated,
+    zero-padded), then cbName and object-type 0x01 (storage). Cell
+    text merely mentioning the name never matches this layout."""
+    encoded = name.encode("utf-16-le")
+    return (
+        encoded
+        + b"\x00\x00"
+        + b"\x00" * (64 - len(encoded) - 2)
+        + (len(encoded) + 2).to_bytes(2, "little")
+        + b"\x01"
+    )
+
+
 def _guard_xls(data: bytes) -> None:
-    """Legacy .xls (OLE): quarantine VBA macro storage markers."""
-    for marker in (b"_VBA_PROJECT", "VBA".encode("utf-16-le"), "Macros".encode("utf-16-le")):
+    """Legacy .xls (OLE): quarantine VBA macro storage (SEC-03).
+
+    Only real macro-storage/stream names match — ``_VBA_PROJECT``
+    (incl. ``_VBA_PROJECT_CUR``), the ``PROJECTwm`` / ``__SRP_*``
+    project streams, and exact OLE storage entries named ``VBA`` /
+    ``Macros``. Bare UTF-16 ``VBA``/``Macros`` substrings are NOT
+    markers: a cell reading "VBA Macros training" is benign text,
+    not a macro (previous broad markers false-positived on it)."""
+    markers = (
+        b"_VBA_PROJECT",
+        "_VBA_PROJECT".encode("utf-16-le"),
+        "PROJECTwm".encode("utf-16-le"),
+        "__SRP_".encode("utf-16-le"),
+        _ole_storage_entry("VBA"),
+        _ole_storage_entry("Macros"),
+    )
+    for marker in markers:
         if marker in data:
             raise QuarantineError("QUARANTINED_MACRO: legacy spreadsheet contains macros")
 
@@ -1469,9 +1506,23 @@ def _guard_pdf(data: bytes, source_path=None) -> None:
                     raise QuarantineError(
                         "QUARANTINED_ACTIVE_PDF: JavaScript/launch action in object stream"
                     )
-        if data:
-            eof = data.rfind(b"%%EOF")
-            tail = data[eof + 5 :] if eof != -1 else b""
+        # NEW-BUG-02: run_job passes only the first 64 KB as ``data``
+        # (head sniff) for path-opened PDFs, so scanning ``data`` for
+        # %%EOF silently skipped the appended-payload check on every
+        # PDF > 64 KB. With source_path, read the file's last 64 KB
+        # and scan after the final %%EOF found there.
+        scan = data or b""
+        if source_path:
+            try:
+                with open(source_path, "rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    fh.seek(max(0, fh.tell() - 65536))
+                    scan = fh.read(65536)
+            except OSError:
+                scan = data or b""  # doc already opened; fall back to head
+        if scan:
+            eof = scan.rfind(b"%%EOF")
+            tail = scan[eof + 5 :] if eof != -1 else b""
             if tail.strip() and _PDF_ACTIVE_RE.search(
                 _strip_pdf_strings(tail.decode("latin-1", "ignore"))
             ):
