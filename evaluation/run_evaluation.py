@@ -147,6 +147,7 @@ def main():
                 "invoice": gt["invoice_number"],
                 "file": fname,
                 "validation_errors": [e["code"] for e in errors],
+                "seconds": round(times[-1], 4),
             }
         )
     report = {
@@ -160,6 +161,11 @@ def main():
         "overall_field_accuracy": round(sum(field_correct.values()) / sum(field_total.values()), 4),
         "avg_processing_seconds": round(sum(times) / len(times), 4) if times else None,
         "max_processing_seconds": round(max(times), 4) if times else None,
+        # Nearest-rank P95 over per-document times (also stored per detail
+        # above, so the figure is reproducible from the report itself).
+        "p95_processing_seconds": (
+            round(sorted(times)[max(0, -(-95 * len(times) // 100) - 1)], 4) if times else None
+        ),
         "notes": "Case INV-2026-017 omits supplier (extraction must return null); INV-2026-018 has a wrong total (validation must flag TOTAL_MISMATCH).",
         "details": details,
     }

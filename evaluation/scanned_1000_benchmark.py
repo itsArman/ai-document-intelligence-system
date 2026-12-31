@@ -471,7 +471,7 @@ def main() -> int:
         pipeline_seconds = time.monotonic() - pipe_started
         del data
         failed_pages = parts[0]["meta"].get("failed_pages") or [] if parts else []
-        ocr_passes = parts[0]["meta"].get("ocr_passes") or [] if parts else []
+        ocr_pass_counts = parts[0]["meta"].get("ocr_pass_summary") or {} if parts else {}
         progress.update(
             stage="extracting_validating",
             pages_done=pages,
@@ -548,7 +548,7 @@ def main() -> int:
         "total_exact_matches": total_matches,
         "manual_review_records": manual_review,
         "validation_error_codes": validation_error_codes,
-        "ocr_pass_counts": {name: ocr_passes.count(name) for name in sorted(set(ocr_passes))},
+        "ocr_pass_counts": ocr_pass_counts,
         "peak_rss_mb": peak_rss_mb,
         "host": host_specs(),
         "pdf_committed": False,
