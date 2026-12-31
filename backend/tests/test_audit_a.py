@@ -133,7 +133,7 @@ def test_european_extraction_and_line_items():
     )
     assert items[0]["quantity"] == 2.0 and items[0]["unit_price"] == 150.5
     assert items[0]["amount"] == 301.0
-    assert items[1]["unit_price"] == 10.13
+    assert items[1]["unit_price"] == 10.125  # NEW-BUG-04: 3-decimal unit price preserved
     pipe = extract_line_items("Widget | 2 | 1.234,56 | 2.469,12")
     assert pipe[0]["unit_price"] == 1234.56 and pipe[0]["amount"] == 2469.12
 
