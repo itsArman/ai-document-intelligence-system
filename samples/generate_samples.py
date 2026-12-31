@@ -96,11 +96,36 @@ def bangla_image() -> Image.Image | None:
             break
     if font is None:
         return None
+    # Latin runs (INV-BN-001) need a Latin font: Bengali fonts may lack
+    # Latin glyphs and render tofu boxes.
+    latin_path = next(
+        (
+            q
+            for q in (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "C:/Windows/Fonts/arial.ttf",
+            )
+            if Path(q).exists()
+        ),
+        None,
+    )
+    latin = ImageFont.truetype(latin_path, 34) if latin_path else font
     img = Image.new("RGB", (1000, 640), "white")
     draw = ImageDraw.Draw(img)
     y = 40
     for line in BANGLA_LINES:
-        draw.text((50, y), line, font=font, fill="black")
+        x = 50
+        runs = []
+        for ch in line:
+            bn = ord(ch) >= 0x900
+            if runs and runs[-1][0] == bn:
+                runs[-1][1] += ch
+            else:
+                runs.append([bn, ch])
+        for bn, run in runs:
+            f = font if bn else latin
+            draw.text((x, y), run, font=f, fill="black")
+            x += draw.textlength(run, font=f)
         y += 70
     return img
 
