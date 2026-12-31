@@ -19,7 +19,7 @@ flowchart LR
   AI -.->|feature summary only, never raw text| BIVIA[api.articul8.ai/bivia/choice]
   VAL --> DB[(SQLite default / PostgreSQL via DATABASE_URL)]
   AI --> DB
-  API --> SEARCH[Keyword + semantic: embeddings if installed, else TF-IDF labelled]
+  API --> SEARCH[Keyword + semantic + structured filters currency/total/date: embeddings if installed, else TF-IDF labelled, mode+score returned]
   SEARCH --> DB
   API --> EXPORT[JSON / CSV export]
 ```
@@ -73,6 +73,7 @@ erDiagram
     TEXT filename
     TEXT file_type
     INTEGER size_bytes
+    TEXT content_hash "SHA-256 of original, indexed; duplicate-content guard"
     TEXT status "queued|processing|completed|failed|quarantined"
     TEXT parent_id "multi-invoice source record"
     INTEGER part_index
@@ -119,8 +120,9 @@ Multi-invoice parts are sibling `documents` rows sharing one stored
 original (`parent_id` = first part). Register rows and TIFF frames use
 the same part mechanism.
 Indexes: `status`, `created_at`, `invoice_number`, `manual_review`,
-`processing_history(document_id)`. `init_db()` creates everything idempotently
-and migrates older databases in place (adds `invoice_number` + backfills).
+`content_hash`, `processing_history(document_id)`. `init_db()` creates
+everything idempotently and migrates older databases in place (adds
+`invoice_number` + `content_hash`, backfills invoice numbers).
 
 ## Design decisions vs suggested technologies
 The brief suggests React/Next.js, Node/NestJS, Python OCR, pandas/openpyxl, an
@@ -166,8 +168,13 @@ allows alternatives with explanation:
 - API: reverse proxy with TLS; optional built-in API key
   (`AUTH_ENABLED=1`, off by default for assessment review), rate
   limiting, per-tenant isolation if multi-company.
-- A 1000-page **digital** PDF processes page-by-page in well under a
-  second (measured, `evaluation/large_pdf_report.json`). Scanned PDFs
-  OCR page-wise in parallel with persisted progress + resume; 20-page
-  benchmark and labelled 1000-page extrapolation:
-  `evaluation/scanned_pdf_report.json`.
+- A 1000-page **digital** PDF processes page-by-page in 0.11 s
+  (measured, `evaluation/large_pdf_report.json`). Scanned PDFs OCR
+  page-wise in parallel with persisted progress + resume. The
+  1000-page scanned case is a **real measured run, not an
+  extrapolation**: 97.19 MB compressed grayscale-JPEG PDF (~94.9
+  KB/page), 1000 records, 0 failed pages, invoice number + total exact
+  on 1000/1000 pages, 4,864.02 s pipeline (81.07 min, 0.206 pages/s)
+  on a shared loaded 4-vCPU host, peak RSS 1,937 MB
+  (`measured_1000_page_run` in `evaluation/scanned_pdf_report.json`;
+  the older 20-page extrapolation in that file is superseded).

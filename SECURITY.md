@@ -75,8 +75,8 @@ being "unhackable" — no such claim is made.
   values and key-shaped strings; `.env` is gitignored; `.env.example`
   holds placeholders only; `scripts/security_scan.py` runs in CI.
 - **Dependency guard**: CI runs `pip-audit` (backend), `npm audit`
-  (frontend) and the secret scan. Local results are reported honestly
-  An audit tool finding nothing today is not a guarantee about tomorrow.
+  (frontend) and the secret scan. An audit tool finding nothing today
+  is not a guarantee about tomorrow.
 
 ## Deployment checklist
 
@@ -95,6 +95,29 @@ being "unhackable" — no such claim is made.
 4. Move SQLite/uploads to managed storage with backups; rotate any
    external-service key (`ARTICUL8_API_KEY`) on exposure.
 5. Keep dependencies patched; watch pip-audit/npm audit output in CI.
+6. If serving through the bundled nginx (Docker), verify its
+   `client_max_body_size` is at least `MAX_UPLOAD_MB` (plus multipart
+   overhead) and that proxy timeouts fit large uploads/exports, and
+   that the static frontend responses carry the same security headers
+   (CSP, `nosniff`, `X-Frame-Options`) as the API — do not assume the
+   assessment defaults are production-tuned.
+7. Cap total batch size as well as per-file size
+   (`MAX_FILES_PER_UPLOAD` × `MAX_UPLOAD_MB` is the worst case a single
+   request can stream to disk); size disk/quota and request timeouts
+   for that worst case, and alert on quarantine/rate-limit audit events.
+8. Treat document text as untrusted input to the local LLM: keep the
+   grounding check and manual-review flagging on (LLM-filled financial
+   fields are never auto-approved over rule failures), keep Ollama
+   bound to localhost/private network only, and remember only compact
+   feature summaries — never raw text — go to the optional Articul8
+   service.
+9. Secrets: real keys only via environment/secret manager, never in
+   `.env.example` (placeholders only) or git history; rotate
+   `AUTH_API_KEY` / `ARTICUL8_API_KEY` on any suspected exposure and
+   re-run `scripts/security_scan.py` before publishing a fork.
+10. Back up the database **and** the uploads directory together, and
+    test a restore; a database-only backup loses the originals that
+    reprocess/preview depend on.
 
 ## Responsible disclosure
 

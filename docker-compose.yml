@@ -29,8 +29,17 @@ services:
       LLM_MODE: "${LLM_MODE:-auto}"
       OLLAMA_HOST: "${OLLAMA_HOST:-http://host.docker.internal:11434}"
       OLLAMA_MODEL: "${OLLAMA_MODEL:-qwen2.5:1.5b}"
+      DATABASE_PATH: "/data/data.db"
+      UPLOAD_DIR: "/data/uploads"
+      MAX_BATCH_UPLOAD_MB: "${MAX_BATCH_UPLOAD_MB:-1024}"
     volumes:
       - docintel-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
   frontend:
     build:
       context: .
@@ -38,7 +47,14 @@ services:
     ports:
       - "127.0.0.1:5173:8080"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
   postgres:
     image: postgres:16-alpine
     profiles: ["scale"]
@@ -48,9 +64,21 @@ services:
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD before using the scale profile}"
     volumes:
       - docintel-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U docintel -d docintel"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
   redis:
     image: redis:7-alpine
     profiles: ["scale"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
   worker:
     build:
       context: .
@@ -59,12 +87,25 @@ services:
     command: ["python", "-m", "app.rq_worker"]
     environment:
       DATABASE_URL: "postgresql://docintel:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD before using the scale profile}@postgres:5432/docintel"
+      DATABASE_PATH: "/data/data.db"
+      # BUG-03: the worker must see the same uploaded originals as the
+      # backend (shared docintel-data volume below) and must not start
+      # the in-process DB polling threads inside the RQ worker.
+      UPLOAD_DIR: "/data/uploads"
+      DISABLE_WORKERS: "1"
+      QUEUE_BACKEND: "rq"
       REDIS_URL: "redis://redis:6379/0"
+      ARTICUL8_API_KEY: "${ARTICUL8_API_KEY:-}"
       LLM_MODE: "${LLM_MODE:-auto}"
       OLLAMA_HOST: "${OLLAMA_HOST:-http://host.docker.internal:11434}"
+      OLLAMA_MODEL: "${OLLAMA_MODEL:-qwen2.5:1.5b}"
+    volumes:
+      - docintel-data:/data
     depends_on:
-      - postgres
-      - redis
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 volumes:
   docintel-data:
   docintel-pg:

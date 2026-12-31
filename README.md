@@ -14,14 +14,18 @@ uncertain records are flagged `MANUAL_REVIEW_REQUIRED`.**
   persistent queue, embeddings, failure scenarios, Articul8 advisory
   layer + local-LLM guardrails).
 - **Extraction evaluation:** 20 labelled synthetic invoices, 20/20 success,
-  **99.37% field accuracy**, ~0.03 s/document average
-  (`evaluation/evaluation_report.json`).
+  **99.37% field accuracy**, **0.192 s/document average**
+  (max 3.5152 s; `avg_processing_seconds`/`max_processing_seconds` in
+  `evaluation/evaluation_report.json`). That report stores only
+  average/max, no per-document times, so a P95 **cannot** be derived
+  from it and none is claimed; `evaluation/run_evaluation.py` now also
+  emits per-document seconds + `p95_processing_seconds` on its next run.
 - **Degraded-scan OCR:** 13/13 variants (clean, skew 3°/7°/−5°, rotated
   90°/180°, blurred, noisy, low-contrast, dark, JPEG q30, low-res,
   blur+skew+low-contrast) extract **all 9 checked fields correctly**
   (`evaluation/ocr_robustness_report.json`, per-variant detail included).
 - **Large PDF:** 1000-page digital PDF processed page-by-page in **0.11 s**
-  (~8,800 pages/s, peak RSS ~58 MB) (`evaluation/large_pdf_report.json`).
+  (8,791.4 pages/s, peak RSS 58.0 MB) (`evaluation/large_pdf_report.json`).
 - **Expanded category evaluation (synthetic):** varied layouts, scanned
   images, line items, register rows and multi-invoice files each
   **100% field accuracy** on their labelled cases; label-less rules-only
@@ -29,24 +33,28 @@ uncertain records are flagged `MANUAL_REVIEW_REQUIRED`.**
   (`evaluation/expanded_report.json`).
 - **Scanned PDF:** 20-page image-only PDF (one invoice/page) → 20 records,
   no failed pages; page-wise parallel OCR (balanced, 2 at a time)
-  **37.2 s vs 46.9 s serial (1.26×)** on this host. A real compressed
+  **37.2 s vs 46.94 s serial (1.26×)** on this host. A real compressed
   **1000-page scanned PDF was also measured end-to-end** (grayscale JPEG,
   ~95 KB/page, 97 MB total — inside the 200 MB upload limit, which holds
   ~2,100 pages at this density): **1000 records, 0 failed pages, invoice
-  number and total exact on 1000/1000 pages**, 81 minutes pipeline time
-  on a shared loaded 4-vCPU host (0.206 pages/s; a loaded-host floor,
+  number and total exact on 1000/1000 pages**, 81.07 minutes
+  (4,864.02 s) pipeline time on a shared loaded 4-vCPU host
+  (0.206 pages/s, 4.86 s/page; a loaded-host floor,
   not a dedicated-machine figure) (`evaluation/scanned_pdf_report.json`,
   `measured_1000_page_run`; rerun `evaluation/scanned_1000_benchmark.py`).
 - **Free local LLM extraction (live, synthetic free-form set):** rules-only
   field accuracy **35.42%** → rules + Ollama `qwen2.5:1.5b` **95.83%**
-  (6 paragraph/email-style invoices, 8 fields each); ~7.6–9.3 s/document
-  on this loaded 4-CPU/no-GPU host after a 38 s first-call model load
+  (6 paragraph/email-style invoices, 8 fields each); average
+  **11.525 s/document** over the 6 cases on this loaded 4-CPU/no-GPU
+  host — that average includes the 32.439 s first case (32,416.3 ms
+  LLM latency, first-call model load) and one 0.0 s rules-only control
+  (`not_needed`); the other LLM-invoked cases took 7.902–10.591 s each
   (`evaluation/llm_fallback_report.json`, failures included).
 - **Articul8 Bivia advisory decisions (live, synthetic):** 6/6 scenarios
-  decided sensibly — clean invoice AUTO_APPROVE (p=0.992), total mismatch /
-  missing fields / duplicate MANUAL_REVIEW (p=0.973–0.990), receipt-like
-  document RECEIPT (p=0.965), ambiguous-total candidate pick matching the
-  extracted total (p=0.996); API latency ~51–55 ms (1.86 s for the
+  decided sensibly — clean invoice AUTO_APPROVE (p=0.9921), total mismatch /
+  missing fields / duplicate MANUAL_REVIEW (p=0.9726–0.9898), receipt-like
+  document RECEIPT (p=0.9653), ambiguous-total candidate pick matching the
+  extracted total (p=0.9959); API latency 51.2–54.5 ms (1,858.8 ms for the
   candidate question) (`evaluation/articul8_decision_report.json`).
 
 All datasets are synthetic and labelled as such; no real invoices were
@@ -111,7 +119,12 @@ brief; full rationale table in `docs_architecture.md`.
   downloads lazily on the first semantic search, status in `/health`)
   and semantic search ranks by embedding cosine. If the package/model
   is unavailable, TF-IDF lexical fallback is used and labelled
-  `semantic_tfidf` in API/UI — never presented as embeddings.
+  `semantic_tfidf` in API/UI — never presented as embeddings. The
+  dashboard shows the actual search mode as a badge
+  (keyword / semantic-embeddings / semantic-TF-IDF-fallback) plus each
+  result's score, and structured filters (currency, min/max total,
+  invoice-date from/to) combine with the query via
+  `GET /search?q=&mode=&currency=&min_total=&max_total=&date_from=&date_to=`.
 - **Large scanned PDFs:** page-wise parallel OCR bounded by performance
   mode, pages streamed render→OCR→release with a bounded number in
   flight (never all rendered pages in RAM), persisted progress
@@ -241,7 +254,7 @@ unit-tested with fakes):
 | GET | `/documents/{id}/history` | Processing + correction audit trail |
 | PATCH | `/documents/{id}/correct` | Manual correction (re-validates, audit-logged) |
 | POST | `/documents/{id}/reprocess` | Reprocess from stored original |
-| GET | `/search?q=&mode=keyword\|semantic` | Keyword / semantic (embeddings, else TF-IDF labelled) |
+| GET | `/search?q=&mode=keyword\|semantic&currency=&min_total=&max_total=&date_from=&date_to=` | Keyword / semantic (embeddings, else TF-IDF labelled) + structured filters; response carries `mode` and per-result `score` |
 | GET | `/documents/{id}/original` | Original file (inline preview) |
 | GET | `/export?format=json\|csv` | Export ALL documents (every status), streamed |
 | GET | `/stats` | Aggregate counts |
@@ -383,7 +396,7 @@ parts and `embedding_json`), `jobs` (persistent queue), `page_cache`
 - Default SQLite + DB job queue handle 2000-file batches on one host;
   multi-host scale uses the optional PostgreSQL + Redis/RQ profile
   (implemented, Docker-untested here). A compressed 1000-page
-  **scanned** PDF is measured (81 min on a shared loaded host, 0 failed
+  **scanned** PDF is measured (81.07 min on a shared loaded host, 0 failed
   pages — see above); throughput on a dedicated machine is unmeasured,
   and uncompressed scans hit the 200 MB upload limit much sooner.
 - Docker/compose, PostgreSQL and Redis/RQ are provided but **not
@@ -408,6 +421,14 @@ parts and `embedding_json`), `jobs` (persistent queue), `page_cache`
   feature summaries, not real documents; its probability is a model
   output, not a proven accuracy. The layer is disabled unless the
   candidate sets `ARTICUL8_API_KEY`; an outage degrades to rules alone.
+- Line-item name extraction was measured during development on a
+  66-document / 158-item sample (2.5% → 77.8% exact name match, recorded
+  as an aggregate in `CHANGELOG.md` 1.8.0), but that run's script and
+  per-document JSON were not kept in this repo, so the figure is not
+  independently reproducible from `evaluation/` and no
+  `line_item_report.json` is fabricated from the aggregate. The
+  reproducible line-item evidence here is the `line_items` category in
+  `evaluation/expanded_report.json` (2 files, 16/16 fields).
 - The local LLM is a small CPU model: slower per document than rules and
   weaker than large hosted models. Grounding guardrails reject invented
   values, but a grounded-yet-wrong pick (e.g. the wrong amount that does

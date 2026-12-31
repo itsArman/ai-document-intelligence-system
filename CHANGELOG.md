@@ -1,5 +1,32 @@
 # Changelog
 
+## 2.2.0 — Master-audit fixes (2026-12-31)
+- Frontend: manual-review modal now refreshes from the saved record
+  (no stale fields); non-numeric corrections are rejected in the UI
+  instead of becoming `null`; documents with failed pages
+  (`PAGES_FAILED`) get a Reprocess button; TIFF originals are offered
+  as a download instead of a broken inline image; polling no longer
+  overwrites search results; detail/history replies for a previously
+  selected document are dropped; a wrong API key prompts once and
+  retries once (no prompt loop).
+- Search UI: actual mode badge (keyword / semantic-embeddings /
+  semantic-TF-IDF-fallback), per-result score column, and structured
+  filter inputs (currency, min/max total, invoice-date range) wired
+  to the `/search` parameters.
+- Backend hardening from the same audit (extraction/validation,
+  queue/reprocess idempotency, cross-verification, upload/auth
+  guards, deployment config) landed alongside this entry; see the
+  code and tests for the per-area detail.
+- Docs honesty: README latency figures synced exactly to the
+  `evaluation/*.json` reports (clean-set 0.192 s/document average;
+  LLM average 11.525 s/document incl. first-call model load; P95 not
+  derivable from the stored report and not claimed —
+  `run_evaluation.py` now emits per-document seconds + P95);
+  architecture ERD gains `content_hash` and the measured (not
+  extrapolated) 1000-page scanned run; SECURITY production checklist
+  extended (proxy body-size/headers, batch caps, LLM untrusted-input
+  handling, secrets, backup/restore).
+
 ## 2.1.1 — Compose/container security (2026-12-31)
 - Compose: backend/frontend bind 127.0.0.1 only; PostgreSQL/Redis
   publish no host ports; scale profile requires POSTGRES_PASSWORD
