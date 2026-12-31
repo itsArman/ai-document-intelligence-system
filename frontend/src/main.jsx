@@ -580,10 +580,14 @@ function App() {
     catch (err) { setError(err.message) }
   }
 
-  const exportResults = async (format, ids = null) => {
+  const exportResults = async (format, ids = null, retried = false) => {
     try {
       const qs = ids ? `&ids=${encodeURIComponent(ids.join(','))}` : ''
       const res = await fetch(`/api/export?format=${format}${qs}`, { headers: headers() })
+      if (res.status === 401 && !retried) {
+        const key = window.prompt('This deployment requires an API key:')
+        if (key) { sessionStorage.setItem('docintel_api_key', key); return exportResults(format, ids, true) }
+      }
       if (!res.ok) throw new Error(`Export failed (${res.status})`)
       const blob = await res.blob()
       const url = URL.createObjectURL(blob)
