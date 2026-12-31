@@ -19,6 +19,9 @@ from datetime import UTC, datetime
 DB_PATH = os.getenv("DATABASE_PATH", os.path.join(os.path.dirname(__file__), "..", "data.db"))
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 _lock = threading.RLock()  # reentrant: tests may hold it to pause workers
+_wal_lock = threading.Lock()
+_wal_paths: set[str] = set()  # WAL is persistent per DB file: set it once per path
+MAX_JOB_ATTEMPTS = 3  # poison-pill cap: attempts >= this dead-letters (BUG-10)
 
 
 def is_postgres() -> bool:
@@ -101,7 +104,15 @@ def conn():
         return _PgConn(DATABASE_URL)
     c = sqlite3.connect(DB_PATH, timeout=30)
     c.row_factory = sqlite3.Row
-    c.execute("PRAGMA journal_mode=WAL")
+    # PERF-03: journal_mode=WAL is persistent in the DB file, so running
+    # the PRAGMA on every connection was pure overhead (and a lock
+    # round-trip). Set it once per DB path per process instead.
+    path_key = os.path.abspath(DB_PATH)
+    if path_key not in _wal_paths:
+        with _wal_lock:
+            if path_key not in _wal_paths:
+                c.execute("PRAGMA journal_mode=WAL")
+                _wal_paths.add(path_key)
     c.execute("PRAGMA busy_timeout=30000")
     return c
 
@@ -194,7 +205,12 @@ def create_document(
 
 
 def update_document(doc_id: str, **kw) -> None:
-    """Update fields, keep invoice_number column in sync, record history."""
+    """Update fields, keep invoice_number column in sync, record history.
+
+    ``_record_history=False`` skips the history row (embedding backfill:
+    PERF-03, an embedding write is not a user-visible state change).
+    """
+    record_history = kw.pop("_record_history", True)
     if "result_json" in kw and kw["result_json"]:
         try:
             kw["invoice_number"] = json.loads(kw["result_json"]).get("invoice_number")
@@ -226,7 +242,7 @@ def update_document(doc_id: str, **kw) -> None:
         cur = c.execute(f"UPDATE documents SET {cols} WHERE id=?", (*kw.values(), doc_id))  # nosec B608 - column names allow-listed above, values parameterised
         # A worker finishing after the document was deleted (clear-all)
         # must not recreate it or leave orphan history behind.
-        if cur.rowcount:
+        if cur.rowcount and record_history:
             _history(c, doc_id, kw.get("status", "updated"), kw.get("error"))
 
 
@@ -361,9 +377,11 @@ def stats() -> dict:
 
 
 def documents_by_invoice(invoice_number: str, exclude_id: str | None = None) -> list[dict]:
+    """Same invoice number, case/whitespace-insensitive (BUG-07):
+    'inv-1', ' INV-1 ' and 'Inv-1' are the same invoice."""
     with conn() as c:
         rows = c.execute(
-            "SELECT * FROM documents WHERE invoice_number=? AND id!=?",
+            "SELECT * FROM documents WHERE UPPER(TRIM(invoice_number))=UPPER(TRIM(?)) AND id!=?",
             (invoice_number, exclude_id or ""),
         ).fetchall()
     return [_row(r) for r in rows]
@@ -376,7 +394,9 @@ def invoice_numbers(exclude_id: str | None = None) -> set:
             "WHERE invoice_number IS NOT NULL AND id!=?",
             (exclude_id or "",),
         ).fetchall()
-    return {r[0] for r in rows}
+    # BUG-03: rows are dict-like on BOTH backends (sqlite3.Row and
+    # psycopg dict_row); r[0] raised KeyError: 0 on PostgreSQL.
+    return {r["invoice_number"] for r in rows}
 
 
 def history(doc_id: str) -> list[dict]:
@@ -406,14 +426,34 @@ def _row(r) -> dict:
 
 def iter_documents(page: int = 500):
     """Yield every document (newest first) page by page — export of
-    thousands of rows without loading them all into memory."""
-    offset = 0
+    thousands of rows without loading them all into memory.
+
+    PERF-03: keyset (cursor) pagination on (created_at, id) instead of
+    OFFSET, so page N costs the same as page 1 and rows inserted during
+    an export cannot shift/duplicate already-yielded rows.
+    """
+    cursor_created, cursor_id = None, None
     while True:
-        rows = list_documents(limit=page, offset=offset)
+        with conn() as c:
+            if cursor_created is None:
+                rows = c.execute(
+                    "SELECT * FROM documents ORDER BY created_at DESC, id DESC LIMIT ?",
+                    (page,),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT * FROM documents WHERE created_at < ? "
+                    "OR (created_at = ? AND id < ?) "
+                    "ORDER BY created_at DESC, id DESC LIMIT ?",
+                    (cursor_created, cursor_created, cursor_id, page),
+                ).fetchall()
         if not rows:
             return
-        yield from rows
-        offset += len(rows)
+        docs = [_row(r) for r in rows]
+        yield from docs
+        cursor_created, cursor_id = docs[-1]["created_at"], docs[-1]["id"]
+        if len(docs) < page:
+            return
 
 
 def delete_document(doc_id: str) -> None:
@@ -539,17 +579,18 @@ def claim_job(worker: str, document_id: str | None = None) -> dict | None:
         if document_id:
             row = c.execute(
                 "SELECT * FROM jobs WHERE status='queued' AND document_id=? "
-                "ORDER BY created_at LIMIT 1",
-                (document_id,),
+                "AND attempts < ? ORDER BY created_at LIMIT 1",
+                (document_id, MAX_JOB_ATTEMPTS),
             ).fetchone()
         else:
             # Fast formats first: PDFs/spreadsheets must not wait behind
             # slow OCR image jobs in the queue.
             row = c.execute(
                 "SELECT j.* FROM jobs j JOIN documents d ON d.id=j.document_id "
-                "WHERE j.status='queued' ORDER BY "
+                "WHERE j.status='queued' AND j.attempts < ? ORDER BY "
                 "CASE WHEN d.file_type IN ('.jpg','.jpeg','.png','.tiff','.tif') "
-                "THEN 1 ELSE 0 END, j.created_at LIMIT 1"
+                "THEN 1 ELSE 0 END, j.created_at LIMIT 1",
+                (MAX_JOB_ATTEMPTS,),
             ).fetchone()
         if not row:
             return None
@@ -579,6 +620,27 @@ def recover_jobs() -> int:
     Returns how many jobs were recovered/created."""
     recovered = 0
     with _lock, conn() as c:
+        # BUG-10 dead-letter: a job that already burned MAX_JOB_ATTEMPTS
+        # claims (poison pill / crash loop) is failed for good instead of
+        # being requeued forever; its document is marked failed so the
+        # orphan sweep below does not resurrect it.
+        dead = c.execute(
+            "SELECT id, document_id FROM jobs WHERE status IN ('queued','processing') "
+            "AND attempts >= ?",
+            (MAX_JOB_ATTEMPTS,),
+        ).fetchall()
+        for row in dead:
+            c.execute(
+                "UPDATE jobs SET status='failed', worker=NULL, "
+                "error='dead-letter: exceeded max attempts', updated_at=? WHERE id=?",
+                (_now(), row["id"]),
+            )
+            c.execute(
+                "UPDATE documents SET status='failed', "
+                "error='PROCESSING_FAILED: exceeded max attempts (dead-letter)', "
+                "updated_at=? WHERE id=? AND status IN ('queued','processing')",
+                (_now(), row["document_id"]),
+            )
         cur = c.execute(
             "UPDATE jobs SET status='queued', worker=NULL, updated_at=? WHERE status='processing'",
             (_now(),),
@@ -642,7 +704,11 @@ def clear_page_cache(doc_id: str) -> None:
 
 
 def set_embedding(doc_id: str, vector: list[float]) -> None:
-    update_document(doc_id, embedding_json=json.dumps([round(float(x), 6) for x in vector]))
+    update_document(
+        doc_id,
+        embedding_json=json.dumps([round(float(x), 6) for x in vector]),
+        _record_history=False,
+    )
 
 
 def embeddings() -> dict[str, list[float]]:
@@ -656,6 +722,44 @@ def embeddings() -> dict[str, list[float]]:
             except Exception:
                 continue
         return out
+
+
+def search_candidates(
+    q: str = "",
+    invoice_number: str | None = None,
+    supplier: str | None = None,
+    currency: str | None = None,
+    limit: int = 20000,
+) -> list[dict]:
+    """SQL prefilter for /search (GAP-02): completed documents only,
+    narrowed in SQL by invoice number (indexed column, case-insensitive)
+    and by LIKE over extracted_text/result_json for the keyword, supplier
+    and currency, so Python-side structured filtering/ranking only ever
+    touches plausible rows instead of the newest 5,000 documents.
+    Exact structured checks still happen in the caller (LIKE is a
+    superset filter: it may over-match, never under-match, because the
+    searched strings appear verbatim in result_json/extracted_text).
+    """
+    like = "ILIKE" if is_postgres() else "LIKE"
+    where = ["status='completed'"]
+    params: list = []
+    if invoice_number:
+        where.append("UPPER(TRIM(invoice_number))=UPPER(TRIM(?))")
+        params.append(invoice_number)
+    for term in (q, supplier, currency):
+        if term:
+            where.append(
+                f"(extracted_text {like} ? ESCAPE '\\' OR result_json {like} ? ESCAPE '\\')"  # nosec B608 - like is a fixed keyword, values parameterised
+            )
+            needle = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            params += [needle, needle]
+    sql = (
+        "SELECT * FROM documents WHERE "
+        + " AND ".join(where)  # nosec B608 - fixed clauses, values parameterised
+        + " ORDER BY created_at DESC, id DESC LIMIT ?"
+    )
+    with conn() as c:
+        return [_row(r) for r in c.execute(sql, (*params, limit))]
 
 
 def siblings(parent_id: str) -> list[dict]:

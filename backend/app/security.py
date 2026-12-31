@@ -1,10 +1,11 @@
 """Security guard layer: headers, host validation, redaction, CSV escaping.
 
-Design stance (see SECURITY.md): NO access key/auth machinery at all —
-reviewers clone and run with zero credentials and zero hassle. Guards
-(headers, host validation, upload quarantine, CSV formula escaping,
-audit log, secret redaction) are always on. Auth/TLS must be added by
-the operator before any real deployment.
+Design stance (see SECURITY.md): NO access key/auth by default —
+reviewers clone and run with zero credentials and zero hassle
+(optional AUTH_ENABLED=1 + AUTH_API_KEY in main.py adds an API key for
+real deployments). Guards (headers, host validation, upload
+quarantine, CSV formula escaping, audit log, secret redaction) are
+always on.
 """
 
 import logging
@@ -74,7 +75,7 @@ def client_ip(request, trust_proxy: bool) -> str:
 
 # ------------------------------------------------------------ CSV export
 
-_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 
 
 def csv_safe(value):
@@ -86,8 +87,11 @@ def csv_safe(value):
     """
     if not isinstance(value, str) or not value:
         return value
-    stripped = value.lstrip(" \t")
-    if value[0] in _FORMULA_PREFIXES or (stripped and stripped[0] in "=+@"):
+    # SEC-03: "\n=cmd" and " -cmd" (whitespace then '-') also execute in
+    # some spreadsheet apps; strip all leading whitespace incl. newlines
+    # and check '-' too, not only =+@.
+    stripped = value.lstrip(" \t\r\n")
+    if value[0] in _FORMULA_PREFIXES or (stripped and stripped[0] in "=+@-"):
         return "'" + value
     return value
 

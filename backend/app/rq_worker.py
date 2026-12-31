@@ -5,9 +5,15 @@ multi-host scale-out: install requirements-optional.txt, set
 QUEUE_BACKEND=rq and REDIS_URL=redis://..., run this module as the
 worker process (docker compose --profile scale up). Job semantics are
 the same: claim -> run_job -> finish; RQ retries failed jobs.
+
+BUG-03: DISABLE_WORKERS=1 is forced before app.main is imported, so
+importing run_job here never starts the in-process DB polling threads
+inside the RQ worker (double-processing / competing claims).
 """
 
 import os
+
+os.environ["DISABLE_WORKERS"] = "1"
 
 
 def run_job_by_id(doc_id: str) -> None:
@@ -16,6 +22,7 @@ def run_job_by_id(doc_id: str) -> None:
 
     doc = db.get_document(doc_id)
     if doc:
+        # Child parts redirect to the parent inside run_job (BUG-06).
         run_job(doc["id"], doc["filename"])
 
 

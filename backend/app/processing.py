@@ -93,25 +93,32 @@ def performance_info() -> dict:
 
 _rapidocr_engine = None
 _rapidocr_failed = False
+_rapidocr_lock = threading.Lock()
 
 
 def _get_rapidocr():
-    """Lazy singleton: RapidOCR (ONNX) ships its models in the pip package."""
+    """Lazy singleton: RapidOCR (ONNX) ships its models in the pip package.
+
+    Double-checked locking: concurrent cold-start workers must not each
+    build an engine (BUG-10 race)."""
     global _rapidocr_engine, _rapidocr_failed
     if _rapidocr_engine is not None or _rapidocr_failed:
         return _rapidocr_engine
-    try:
-        from rapidocr_onnxruntime import RapidOCR
+    with _rapidocr_lock:
+        if _rapidocr_engine is not None or _rapidocr_failed:
+            return _rapidocr_engine
+        try:
+            from rapidocr_onnxruntime import RapidOCR
 
-        threads = PRESET["onnx_threads"]
-        _rapidocr_engine = (
-            RapidOCR(intra_op_num_threads=threads, inter_op_num_threads=1)
-            if threads > 0
-            else RapidOCR()
-        )
-    except Exception:
-        _rapidocr_failed = True
-    return _rapidocr_engine
+            threads = PRESET["onnx_threads"]
+            _rapidocr_engine = (
+                RapidOCR(intra_op_num_threads=threads, inter_op_num_threads=1)
+                if threads > 0
+                else RapidOCR()
+            )
+        except Exception:
+            _rapidocr_failed = True
+        return _rapidocr_engine
 
 
 def tesseract_cmd() -> str | None:
@@ -273,10 +280,11 @@ def _tesseract_run(img, lang: str, psm: int = 6, tsv: bool = False) -> str:
     cmd = tesseract_cmd()
     if not cmd:
         raise ProcessingError("OCR_UNAVAILABLE: tesseract not found")
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
-        img.save(f.name)
-        path = f.name
+    path = None
     try:
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+            path = f.name
+        img.save(path)  # if save fails, finally still removes the temp file
         args = [cmd, path, "stdout", "--psm", str(psm), "-l", lang]
         if tsv:
             # -c instead of the "tsv" config file: project tessdata has no
@@ -287,7 +295,11 @@ def _tesseract_run(img, lang: str, psm: int = 6, tsv: bool = False) -> str:
             raise ProcessingError(f"OCR_FAILED: {out.stderr.strip()[:200]}")
         return out.stdout
     finally:
-        os.unlink(path)
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
 
 
 def _tesseract_text(img, lang: str | None = None, psm: int = 6) -> str:
@@ -380,7 +392,7 @@ def _ocr_score(text: str, conf: float) -> float:
     try:
         from .extraction import extract_invoice
 
-        result = extract_invoice(text)
+        result = extract_invoice(text, use_llm=False)  # scoring: never call the LLM (BUG-01)
         fields = (
             "invoice_number",
             "invoice_date",
@@ -501,7 +513,7 @@ def _ocr_acceptable(text: str, score: float) -> bool:
     try:
         from .extraction import extract_invoice
 
-        r = extract_invoice(text)
+        r = extract_invoice(text, use_llm=False)  # scoring: never call the LLM (BUG-01)
         return all(
             r.get(f) is not None
             for f in ("invoice_number", "invoice_date", "supplier_name", "total")
@@ -632,6 +644,16 @@ def _tesseract_variants(img):
         yield "bangla_tesseract_gray_psm6", gray, 6, scale
 
 
+def _pass_summary(passes) -> dict:
+    """OCR pass counts only (PERF-02): a 1,000-page job must not copy a
+    1,000-entry ocr_passes list into every child record."""
+    summary: dict[str, int] = {}
+    for name in passes or []:
+        key = str(name) if name else "unknown"
+        summary[key] = summary.get(key, 0) + 1
+    return summary
+
+
 def _ocr_image_inner(data: bytes, progress_cb=None) -> tuple[str, dict]:
     """OCR an image; multi-frame TIFFs OCR *every* frame (page markers).
 
@@ -649,13 +671,15 @@ def _ocr_image_inner(data: bytes, progress_cb=None) -> tuple[str, dict]:
     if frames <= 1:
         return _ocr_pil_inner(img)
     cap_frames = _env_int("MAX_TIFF_FRAMES", 50)
-    texts, failed, passes = [], [], []
+    texts, failed, passes, engines = [], [], [], []
     for i in range(min(frames, cap_frames)):
         try:
             img.seek(i)
             frame = img.copy()
             text, meta = _ocr_pil_inner(frame)
             passes.append(meta.get("ocr_pass"))
+            if meta.get("ocr_engine") and meta["ocr_engine"] not in engines:
+                engines.append(meta["ocr_engine"])
         except Exception as e:  # one bad frame must not lose the others
             log.warning("TIFF frame %d OCR failed: %s", i + 1, e)
             text, failed = "", failed + [i + 1]
@@ -670,9 +694,12 @@ def _ocr_image_inner(data: bytes, progress_cb=None) -> tuple[str, dict]:
                 }
             )
     meta = {
-        "ocr_engine": "rapidocr-onnxruntime",
+        # Actual engine(s) that ran per frame (BUG-12), not hardcoded.
+        "ocr_engine": "+".join(engines) if engines else ocr_engine_name(),
+        "ocr_engines": engines,
         "ocr_pass": "multi_frame_tiff",
-        "ocr_passes": passes,
+        "ocr_pass_summary": _pass_summary(passes),
+        "ocr_passes_tried": len(passes),
         "frames": frames,
         "pages": frames,
         "pages_done": min(frames, cap_frames),
@@ -810,7 +837,9 @@ def _sniff(ext: str, data: bytes) -> None:
         )
 
 
-def process_pdf(data: bytes, progress_cb=None, cached_pages=None, page_cb=None) -> tuple[str, dict]:
+def process_pdf(
+    data: bytes = b"", progress_cb=None, cached_pages=None, page_cb=None, source_path=None
+) -> tuple[str, dict]:
     """Digital text page-by-page; scanned pages OCR in parallel, streamed.
 
     Page OCR concurrency is bounded by PERFORMANCE_MODE (OCR_CONCURRENCY:
@@ -825,104 +854,111 @@ def process_pdf(data: bytes, progress_cb=None, cached_pages=None, page_cb=None) 
     page finishes. ``cached_pages`` ({page_no: text}) resumes a previous
     run: cached pages are reused and only missing/failed pages are OCR'd
     again; ``page_cb(page_no, text)`` persists each finished page so a
-    crash/restart can resume.
+    crash/restart can resume. ``source_path`` opens the PDF by path
+    (pymupdf.open(path), streamed from disk) instead of from bytes.
     """
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
     import pymupdf
 
     try:
-        doc = pymupdf.open(stream=data, filetype="pdf")
+        # Path open streams from disk; bytes are the fallback (PERF-02).
+        doc = (
+            pymupdf.open(source_path) if source_path else pymupdf.open(stream=data, filetype="pdf")
+        )
     except Exception as e:
         raise ProcessingError(f"CORRUPTED_PDF: {e}") from e
-    if doc.needs_pass:
-        raise ProcessingError("ENCRYPTED_PDF: password-protected PDF is not supported")
-    total_pages = doc.page_count
-    cached_pages = cached_pages or {}
-    pages_text: list[str] = [""] * total_pages
-    failed_pages: list[int] = []
-    ocr_passes: list = []
-    ocr_pages = 0
-    done = 0
+    try:
+        if doc.needs_pass:
+            raise ProcessingError("ENCRYPTED_PDF: password-protected PDF is not supported")
+        total_pages = doc.page_count
+        cached_pages = cached_pages or {}
+        pages_text: list[str] = [""] * total_pages
+        failed_pages: list[int] = []
+        ocr_passes: list = []
+        ocr_pages = 0
+        done = 0
 
-    def report_progress() -> None:
-        if progress_cb:
-            progress_cb(
-                {
-                    "pages_done": done,
-                    "pages_total": total_pages,
-                    "failed_pages": sorted(failed_pages),
-                    "stage": "ocr_pages",
-                }
-            )
+        def report_progress() -> None:
+            if progress_cb:
+                progress_cb(
+                    {
+                        "pages_done": done,
+                        "pages_total": total_pages,
+                        "failed_pages": sorted(failed_pages),
+                        "stage": "ocr_pages",
+                    }
+                )
 
-    def finish_page(i: int, persist: bool = True) -> None:
-        nonlocal done
-        if persist and page_cb and pages_text[i].strip():
-            page_cb(i + 1, pages_text[i])
-        done += 1
+        def finish_page(i: int, persist: bool = True) -> None:
+            nonlocal done
+            if persist and page_cb and pages_text[i].strip():
+                page_cb(i + 1, pages_text[i])
+            done += 1
+            report_progress()
+
+        workers = max(1, OCR_CONCURRENCY)
+        max_in_flight = workers * 2  # rendered PNGs held at once, hard bound
         report_progress()
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pageocr") as pool:
+            in_flight: dict = {}  # future -> page index
 
-    workers = max(1, OCR_CONCURRENCY)
-    max_in_flight = workers * 2  # rendered PNGs held at once, hard bound
-    report_progress()
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pageocr") as pool:
-        in_flight: dict = {}  # future -> page index
-
-        def collect(futures) -> None:
-            for fut in futures:
-                i = in_flight.pop(fut)
-                try:
-                    ocr_text, meta = fut.result()
-                    if len(ocr_text.strip()) > len(pages_text[i]):
-                        pages_text[i] = ocr_text.strip()
-                    ocr_passes.append(meta.get("ocr_pass"))
-                    if not pages_text[i].strip():
+            def collect(futures) -> None:
+                for fut in futures:
+                    i = in_flight.pop(fut)
+                    try:
+                        ocr_text, meta = fut.result()
+                        if len(ocr_text.strip()) > len(pages_text[i]):
+                            pages_text[i] = ocr_text.strip()
+                        ocr_passes.append(meta.get("ocr_pass"))
+                        if not pages_text[i].strip():
+                            failed_pages.append(i + 1)
+                    except Exception as e:
+                        log.warning("scanned page %d OCR failed: %s", i + 1, e)
                         failed_pages.append(i + 1)
-                except Exception as e:
-                    log.warning("scanned page %d OCR failed: %s", i + 1, e)
-                    failed_pages.append(i + 1)
-                finish_page(i)
+                    finish_page(i)
 
-        for i, page in enumerate(doc):
-            if i + 1 in cached_pages:
-                pages_text[i] = cached_pages[i + 1]
-                finish_page(i, persist=False)
-                continue
-            text = page.get_text().strip()
-            if len(text) >= 20:
+            for i, page in enumerate(doc):
+                if i + 1 in cached_pages:
+                    pages_text[i] = cached_pages[i + 1]
+                    finish_page(i, persist=False)
+                    continue
+                text = page.get_text().strip()
+                if len(text) >= 20:
+                    pages_text[i] = text
+                    finish_page(i)
+                    continue
+                # Scanned page: render -> submit -> release our reference.
+                # Block on the oldest completions when the bound is reached
+                # so rendering never runs ahead of OCR into memory.
+                while len(in_flight) >= max_in_flight:
+                    finished, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                    collect(finished)
                 pages_text[i] = text
-                finish_page(i)
-                continue
-            # Scanned page: render -> submit -> release our reference.
-            # Block on the oldest completions when the bound is reached
-            # so rendering never runs ahead of OCR into memory.
-            while len(in_flight) >= max_in_flight:
+                ocr_pages += 1
+                png = page.get_pixmap(dpi=220).tobytes("png")
+                in_flight[pool.submit(_ocr_image, png)] = i
+                del png
+            while in_flight:
                 finished, _ = wait(in_flight, return_when=FIRST_COMPLETED)
                 collect(finished)
-            pages_text[i] = text
-            ocr_pages += 1
-            png = page.get_pixmap(dpi=220).tobytes("png")
-            in_flight[pool.submit(_ocr_image, png)] = i
-            del png
-        while in_flight:
-            finished, _ = wait(in_flight, return_when=FIRST_COMPLETED)
-            collect(finished)
-    doc.close()
-    text = "\n".join(
-        f"[Page {i + 1}]\n{t}" if total_pages > 1 else t for i, t in enumerate(pages_text)
-    )
-    return text, {
-        "pages": total_pages,
-        "ocr_pages": ocr_pages,
-        "ocr_passes": ocr_passes,
-        "pages_done": total_pages,
-        "pages_total": total_pages,
-        "failed_pages": sorted(failed_pages),
-        "resumed_pages": len(cached_pages),
-        "page_texts": pages_text,
-        "method": "pdf",
-    }
+        text = "\n".join(
+            f"[Page {i + 1}]\n{t}" if total_pages > 1 else t for i, t in enumerate(pages_text)
+        )
+        return text, {
+            "pages": total_pages,
+            "ocr_pages": ocr_pages,
+            "ocr_pass_summary": _pass_summary(ocr_passes),
+            "ocr_passes_tried": len(ocr_passes),
+            "pages_done": total_pages,
+            "pages_total": total_pages,
+            "failed_pages": sorted(failed_pages),
+            "resumed_pages": len(cached_pages),
+            "page_texts": pages_text,
+            "method": "pdf",
+        }
+    finally:
+        doc.close()
 
 
 _SHEET_NAME_WORDS = ("description", "item", "product", "particulars", "বিবরণ", "পণ্যের নাম", "পণ্য")
@@ -986,36 +1022,217 @@ def _emit_sheet_item(lines, cells, name_col, item_cols) -> bool:
     return True
 
 
-def process_spreadsheet(data: bytes, ext: str) -> tuple[str, dict]:
-    """Parse CSV/XLSX/XLS (all sheets); label:value rows normalised so the
-    same extraction rules apply across PDF, Excel and CSV."""
-    import pandas as pd
+def _cell_str(value) -> str:
+    """Spreadsheet cell -> text, preserving dates/numbers readably."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            return ""
+        return str(int(value)) if value.is_integer() and abs(value) < 1e15 else repr(value)
+    # datetime/date/time from openpyxl/xlrd
+    if hasattr(value, "year") and hasattr(value, "isoformat"):
+        text = value.isoformat(sep=" ") if hasattr(value, "hour") else value.isoformat()
+        return text[:-9] if text.endswith(" 00:00:00") else text
+    if hasattr(value, "hour") and hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
+
+
+def _decode_csv(data: bytes) -> tuple[str, str]:
+    """CSV bytes -> (text, encoding): utf-8-sig, then UTF-16 (BOM or NUL
+    pattern), then latin-1. Excel's UTF-16 export must not quarantine."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16"), "utf-16"
+    if data.startswith(b"\xef\xbb\xbf"):
+        return data.decode("utf-8-sig"), "utf-8-sig"
+    sample = data[:4096]
+    if b"\x00" in sample:
+        even_zeros = sum(1 for i in range(0, len(sample), 2) if sample[i] == 0)
+        odd_zeros = sum(1 for i in range(1, len(sample), 2) if sample[i] == 0)
+        pairs = max(len(sample) // 2, 1)
+        # UTF-16LE ASCII text: NULs on odd bytes; BE: NULs on even bytes.
+        if odd_zeros > pairs * 0.3 and even_zeros < pairs * 0.05:
+            return data.decode("utf-16-le"), "utf-16-le"
+        if even_zeros > pairs * 0.3 and odd_zeros < pairs * 0.05:
+            return data.decode("utf-16-be"), "utf-16-be"
+    try:
+        return data.decode("utf-8-sig"), "utf-8-sig"
+    except UnicodeDecodeError:
+        return data.decode("latin-1"), "latin-1"
+
+
+def _csv_delimiter(text: str) -> str:
+    """Sniff , ; tab | — European Excel exports use ; with comma decimals."""
+    import csv as _csv
+
+    sample = "\n".join(ln for ln in text.splitlines()[:20] if ln.strip())
+    if not sample:
+        return ","
+    try:
+        return _csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
+    except _csv.Error:
+        counts = {d: sum(ln.count(d) for ln in sample.splitlines()) for d in ",;\t|"}
+        best = max(counts, key=counts.get)
+        return best if counts[best] else ","
+
+
+def _check_sheet_caps(sheet_count: int, rows: int, cols: int) -> None:
+    if sheet_count > _env_int("MAX_SHEETS", 50):
+        raise QuarantineError("QUARANTINED_SPREADSHEET_TOO_LARGE: too many sheets")
+    if cols > _env_int("MAX_SHEET_COLUMNS", 256):
+        raise QuarantineError("QUARANTINED_SPREADSHEET_TOO_LARGE: too many columns")
+    if rows > _env_int("MAX_SHEET_ROWS", 200000):
+        raise QuarantineError("QUARANTINED_SPREADSHEET_TOO_LARGE: too many rows")
+
+
+def _load_csv(data: bytes) -> tuple[dict, dict]:
+    import csv as _csv
+
+    text, encoding = _decode_csv(data)
+    delimiter = _csv_delimiter(text)
+    rows = []
+    max_cols = 0
+    for row in _csv.reader(io.StringIO(text, newline=""), delimiter=delimiter):
+        max_cols = max(max_cols, len(row))
+        _check_sheet_caps(1, len(rows) + 1, max_cols)
+        rows.append([str(c).strip() for c in row])
+    return {"csv": rows}, {"encoding": encoding, "delimiter": delimiter}
+
+
+def _load_xlsx(data: bytes) -> tuple[dict, dict]:
+    """openpyxl data_only=True: formula cells yield their cached values.
+    Hidden sheets are skipped and flagged; merged cells are filled."""
+    from openpyxl import load_workbook
 
     try:
-        if ext == ".csv":
-            sheets = {
-                "csv": pd.read_csv(io.BytesIO(data), dtype=str, keep_default_na=False, header=None)
-            }
-        else:
-            sheets = pd.read_excel(
-                io.BytesIO(data), sheet_name=None, dtype=str, keep_default_na=False, header=None
-            )
+        wb = load_workbook(io.BytesIO(data), data_only=True, read_only=False)
     except Exception as e:
         raise ProcessingError(f"CORRUPTED_SPREADSHEET: {e}") from e
-    if len(sheets) > _env_int("MAX_SHEETS", 50):
-        raise QuarantineError("QUARANTINED_SPREADSHEET_TOO_LARGE: too many sheets")
+    sheets: dict[str, list[list[str]]] = {}
+    hidden: list[str] = []
+    merged_filled = 0
+    total_rows = 0
+    try:
+        _check_sheet_caps(len(wb.worksheets), 0, 0)
+        for ws in wb.worksheets:
+            if ws.sheet_state != "visible":
+                hidden.append(ws.title)
+                continue
+            _check_sheet_caps(0, 0, ws.max_column or 0)
+            fill: dict[tuple[int, int], str] = {}
+            for rng in ws.merged_cells.ranges:
+                value = _cell_str(ws.cell(row=rng.min_row, column=rng.min_col).value).strip()
+                if not value:
+                    continue
+                if (rng.max_row - rng.min_row + 1) * (rng.max_col - rng.min_col + 1) > 1_000_000:
+                    raise QuarantineError(
+                        "QUARANTINED_SPREADSHEET_TOO_LARGE: merged range too large"
+                    )
+                for r in range(rng.min_row, rng.max_row + 1):
+                    for c in range(rng.min_col, rng.max_col + 1):
+                        if (r, c) != (rng.min_row, rng.min_col):
+                            fill[(r, c)] = value
+            rows = []
+            for r_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
+                total_rows += 1
+                _check_sheet_caps(0, total_rows, 0)
+                cells = []
+                for c_idx, value in enumerate(row, start=1):
+                    text = _cell_str(value).strip()
+                    if not text and (r_idx, c_idx) in fill:
+                        text = fill[(r_idx, c_idx)]
+                        merged_filled += 1
+                    cells.append(text)
+                rows.append(cells)
+            sheets[ws.title] = rows
+    finally:
+        wb.close()
+    return sheets, {"hidden_sheets": hidden, "merged_cells_filled": merged_filled}
+
+
+def _load_xls(data: bytes) -> tuple[dict, dict]:
+    """Legacy .xls via xlrd: cached formula values, hidden sheets skipped
+    and flagged, merged cells filled, date cells as ISO text."""
+    import xlrd
+
+    try:
+        try:
+            book = xlrd.open_workbook(file_contents=data, formatting_info=True)
+        except Exception:
+            book = xlrd.open_workbook(file_contents=data)
+    except Exception as e:
+        raise ProcessingError(f"CORRUPTED_SPREADSHEET: {e}") from e
+    sheets: dict[str, list[list[str]]] = {}
+    hidden: list[str] = []
+    merged_filled = 0
+    total_rows = 0
+    _check_sheet_caps(book.nsheets, 0, 0)
+    for idx in range(book.nsheets):
+        sh = book.sheet_by_index(idx)
+        if getattr(sh, "visibility", 0) != 0:
+            hidden.append(sh.name)
+            continue
+        _check_sheet_caps(0, 0, sh.ncols)
+        fill: dict[tuple[int, int], str] = {}
+        for rlo, rhi, clo, chi in getattr(sh, "merged_cells", []) or []:
+            value = _cell_str(sh.cell_value(rlo, clo)).strip()
+            if not value:
+                continue
+            for r in range(rlo, rhi):
+                for c in range(clo, chi):
+                    if (r, c) != (rlo, clo):
+                        fill[(r, c)] = value
+        rows = []
+        for r in range(sh.nrows):
+            total_rows += 1
+            _check_sheet_caps(0, total_rows, 0)
+            cells = []
+            for c in range(sh.ncols):
+                cell = sh.cell(r, c)
+                if cell.ctype == xlrd.XL_CELL_DATE:
+                    value = xlrd.xldate_as_datetime(cell.value, book.datemode)
+                elif cell.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK):
+                    value = None
+                else:
+                    value = cell.value
+                text = _cell_str(value).strip()
+                if not text and (r, c) in fill:
+                    text = fill[(r, c)]
+                    merged_filled += 1
+                cells.append(text)
+            rows.append(cells)
+        sheets[sh.name] = rows
+    return sheets, {"hidden_sheets": hidden, "merged_cells_filled": merged_filled}
+
+
+def _load_sheets(data: bytes, ext: str) -> tuple[dict, dict]:
+    """Parse a spreadsheet ONCE into {sheet: [[cell, ...], ...]} + meta.
+    Callers pass the result on instead of re-parsing (BUG-09 double-parse)."""
+    if ext == ".csv":
+        return _load_csv(data)
+    if ext == ".xlsx":
+        return _load_xlsx(data)
+    if ext == ".xls":
+        return _load_xls(data)
+    raise ProcessingError(f"UNSUPPORTED_TYPE: {ext}")
+
+
+def process_spreadsheet(data: bytes, ext: str, _loaded=None) -> tuple[str, dict]:
+    """Parse CSV/XLSX/XLS (visible sheets); label:value rows normalised so
+    the same extraction rules apply across PDF, Excel and CSV. Hidden
+    sheets are skipped and flagged in meta, never silently read."""
+    sheets, sheet_meta = _loaded if _loaded is not None else _load_sheets(data, ext)
     lines, rows = [], 0
-    for name, df in sheets.items():
-        if df.shape[1] > _env_int("MAX_SHEET_COLUMNS", 256):
-            raise QuarantineError("QUARANTINED_SPREADSHEET_TOO_LARGE: too many columns")
-        rows += len(df)
-        if rows > _env_int("MAX_SHEET_ROWS", 200000):
-            raise QuarantineError("QUARANTINED_SPREADSHEET_TOO_LARGE: too many rows")
+    for name, sheet_rows in sheets.items():
+        rows += len(sheet_rows)
         lines.append(f"[Sheet: {name}]")
         item_cols = None  # {column index: qty/price/amount} under a header row
         name_col = 0
-        for _, row in df.iterrows():
-            cells = [str(c).strip() for c in row.tolist()]
+        for cells in sheet_rows:
+            cells = [str(c).strip() for c in cells]
             if not any(cells):
                 item_cols = None
                 continue
@@ -1026,7 +1243,11 @@ def process_spreadsheet(data: bytes, ext: str) -> tuple[str, dict]:
                 continue
             if item_cols is not None and _emit_sheet_item(lines, cells, name_col, item_cols):
                 continue
-            if (
+            nonempty = [c for c in cells if c]
+            if len(nonempty) > 1 and len(set(nonempty)) == 1:
+                # Merged title filled across columns: emit it once.
+                lines.append(nonempty[0])
+            elif (
                 len(cells) >= 2
                 and cells[0]
                 and cells[1]
@@ -1037,7 +1258,8 @@ def process_spreadsheet(data: bytes, ext: str) -> tuple[str, dict]:
                     lines.append(" | ".join(cells))
             else:
                 lines.append(" | ".join(cells))
-    return "\n".join(lines), {"sheets": list(sheets.keys()), "rows": rows, "method": "spreadsheet"}
+    meta = {"sheets": list(sheets.keys()), "rows": rows, "method": "spreadsheet", **sheet_meta}
+    return "\n".join(lines), meta
 
 
 class QuarantineError(ProcessingError):
@@ -1054,39 +1276,81 @@ def _env_int(name: str, default: int) -> int:
 def _guard_xlsx(data: bytes) -> None:
     """ZIP-level guard for .xlsx (it is a zip): zip-bomb ratios, entry
     count/size caps, traversal entry names, macros (vbaProject), external
-    links, embedded OLE/ActiveX objects."""
+    links, embedded OLE/ActiveX objects. Header sizes can lie, so after
+    the header checks every entry is streamed through the decompressor
+    with an actual byte cap (BUG-09); the ZipFile is always closed."""
     import zipfile
 
-    try:
-        zf = zipfile.ZipFile(io.BytesIO(data))
-        infos = zf.infolist()
-    except Exception as e:
-        raise ProcessingError(f"CORRUPTED_SPREADSHEET: not a valid xlsx zip ({e})") from e
     max_entries = _env_int("MAX_XLSX_ENTRIES", 1000)
     max_uncompressed = _env_int("MAX_XLSX_UNCOMPRESSED_MB", 200) * 1024 * 1024
     max_ratio = _env_int("MAX_DECOMPRESSION_RATIO", 100)
-    if len(infos) > max_entries:
-        raise QuarantineError(f"QUARANTINED_ZIP_BOMB: {len(infos)} zip entries")
-    total_uncompressed = sum(i.file_size for i in infos)
-    total_compressed = sum(i.compress_size for i in infos) or 1
-    if total_uncompressed > max_uncompressed:
-        raise QuarantineError("QUARANTINED_ZIP_BOMB: uncompressed size over cap")
-    if total_uncompressed / total_compressed > max_ratio and total_uncompressed > 10 * 1024 * 1024:
-        raise QuarantineError("QUARANTINED_ZIP_BOMB: decompression ratio over cap")
-    for info in infos:
-        name = info.filename.replace("\\", "/")
-        if name.startswith("/") or ".." in name.split("/"):
-            raise QuarantineError("QUARANTINED_PATH_TRAVERSAL: zip entry escapes archive")
-        low = name.lower()
-        if "vbaproject" in low or low.endswith((".bin", ".vba")) and "vba" in low:
-            raise QuarantineError("QUARANTINED_MACRO: spreadsheet contains VBA macros")
-        if "externallinks/" in low:
-            raise QuarantineError("QUARANTINED_EXTERNAL_LINK: spreadsheet links outside itself")
-        if "embeddings/" in low or "activex/" in low or "oleobject" in low:
-            raise QuarantineError("QUARANTINED_EMBEDDED_OBJECT: embedded OLE/ActiveX object")
-        if info.file_size > 1024 * 1024 and info.compress_size:
-            if info.file_size / info.compress_size > max_ratio:
-                raise QuarantineError("QUARANTINED_ZIP_BOMB: entry decompression ratio")
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            infos = zf.infolist()
+            if len(infos) > max_entries:
+                raise QuarantineError(f"QUARANTINED_ZIP_BOMB: {len(infos)} zip entries")
+            total_uncompressed = sum(i.file_size for i in infos)
+            total_compressed = sum(i.compress_size for i in infos) or 1
+            if total_uncompressed > max_uncompressed:
+                raise QuarantineError("QUARANTINED_ZIP_BOMB: uncompressed size over cap")
+            if (
+                total_uncompressed / total_compressed > max_ratio
+                and total_uncompressed > 10 * 1024 * 1024
+            ):
+                raise QuarantineError("QUARANTINED_ZIP_BOMB: decompression ratio over cap")
+            for info in infos:
+                name = info.filename.replace("\\", "/")
+                if name.startswith("/") or ".." in name.split("/"):
+                    raise QuarantineError("QUARANTINED_PATH_TRAVERSAL: zip entry escapes archive")
+                low = name.lower()
+                if "vbaproject" in low or low.endswith((".bin", ".vba")) and "vba" in low:
+                    raise QuarantineError("QUARANTINED_MACRO: spreadsheet contains VBA macros")
+                if "externallinks/" in low:
+                    raise QuarantineError(
+                        "QUARANTINED_EXTERNAL_LINK: spreadsheet links outside itself"
+                    )
+                if "embeddings/" in low or "activex/" in low or "oleobject" in low:
+                    raise QuarantineError(
+                        "QUARANTINED_EMBEDDED_OBJECT: embedded OLE/ActiveX object"
+                    )
+                if info.file_size > 1024 * 1024 and info.compress_size:
+                    if info.file_size / info.compress_size > max_ratio:
+                        raise QuarantineError("QUARANTINED_ZIP_BOMB: entry decompression ratio")
+            # Streamed actual-size verification: count real decompressed
+            # bytes, aborting the moment the cap is crossed.
+            actual_total = 0
+            for info in infos:
+                if info.is_dir():
+                    continue
+                actual_entry = 0
+                try:
+                    with zf.open(info) as entry:
+                        while True:
+                            chunk = entry.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            actual_entry += len(chunk)
+                            actual_total += len(chunk)
+                            if actual_total > max_uncompressed:
+                                raise QuarantineError(
+                                    "QUARANTINED_ZIP_BOMB: streamed uncompressed size over cap"
+                                )
+                except QuarantineError:
+                    raise
+                except Exception as e:
+                    raise ProcessingError(
+                        f"CORRUPTED_SPREADSHEET: unreadable xlsx entry {info.filename} ({e})"
+                    ) from e
+                if (
+                    actual_entry > 1024 * 1024
+                    and info.compress_size
+                    and actual_entry / info.compress_size > max_ratio
+                ):
+                    raise QuarantineError("QUARANTINED_ZIP_BOMB: entry decompression ratio")
+    except (QuarantineError, ProcessingError):
+        raise
+    except Exception as e:
+        raise ProcessingError(f"CORRUPTED_SPREADSHEET: not a valid xlsx zip ({e})") from e
 
 
 def _guard_xls(data: bytes) -> None:
@@ -1097,41 +1361,123 @@ def _guard_xls(data: bytes) -> None:
 
 
 def _guard_csv(data: bytes) -> None:
-    if b"\x00" in data:
+    """UTF-16 CSV (BOM or NUL pattern, Excel's Unicode export) is allowed;
+    other NUL-bearing binary claimed as CSV is quarantined."""
+    try:
+        text, _encoding = _decode_csv(data[:262144])
+    except Exception as e:
+        raise QuarantineError(f"QUARANTINED_BINARY_CSV: undecodable claimed CSV ({e})") from e
+    if "\x00" in text:
         raise QuarantineError("QUARANTINED_BINARY_CSV: NUL bytes in claimed CSV")
-    head = data[:4096].lstrip()
-    if head[:1] == b"<" and b"<script" in data[:65536].lower():
+    head = text[:4096].lstrip()
+    if head[:1] == "<" and "<script" in text[:65536].lower():
         raise QuarantineError("QUARANTINED_SCRIPT_CSV: script markup in claimed CSV")
 
 
-def _guard_pdf(data: bytes) -> None:
+# Active-content keys in a PDF object dictionary. /OpenAction or /AA
+# alone can be a benign view setting; they quarantine only via the
+# JavaScript/launch action they point at, which these keys catch.
+_PDF_ACTIVE_RE = re.compile(r"/(?:JavaScript|JS|Launch)\b")
+
+
+def _strip_pdf_strings(text: str) -> str:
+    """Remove literal (...) and hex <...> strings and % comments from a
+    PDF object dictionary, so benign text mentioning /JavaScript (a
+    title, an annotation, page text) is not a false positive, while
+    real dictionary keys remain. Also decodes #xx name escapes
+    (/J#53 -> /JS) so hex-obfuscated keys cannot hide."""
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "(":
+            depth = 1
+            i += 1
+            while i < n and depth:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == "(":
+                    depth += 1
+                elif text[i] == ")":
+                    depth -= 1
+                i += 1
+            out.append("()")
+        elif ch == "<" and text[i + 1 : i + 2] == "<":
+            out.append("<<")  # dictionary delimiter, not a hex string
+            i += 2
+        elif ch == "<":
+            end = text.find(">", i)
+            i = n if end == -1 else end + 1
+            out.append("<>")
+        elif ch == "%":
+            end = text.find("\n", i)
+            i = n if end == -1 else end
+        else:
+            out.append(ch)
+            i += 1
+    cleaned = "".join(out)
+    return re.sub(r"#([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), cleaned)
+
+
+def _guard_pdf(data: bytes, source_path=None) -> None:
     """PDF guard: page/object caps, JavaScript, launch actions, embedded
     files. Digital text extraction never executes PDF code, but a file
-    carrying active content is quarantined rather than trusted."""
+    carrying active content is quarantined rather than trusted.
+
+    Object-level scan (SEC-01): every xref object's dictionary is
+    checked with strings stripped — /JS(alert(1)) with no space, hex-
+    obfuscated names, and objects inside compressed object streams
+    (xref_object decompresses ObjStm members; ObjStm streams are also
+    scanned decompressed) are all caught, while benign page/metadata
+    text mentioning JavaScript is not. Data appended after the final
+    %%EOF is scanned too. The document is always closed.
+    """
     import pymupdf
 
     try:
-        doc = pymupdf.open(stream=data, filetype="pdf")
+        doc = (
+            pymupdf.open(source_path) if source_path else pymupdf.open(stream=data, filetype="pdf")
+        )
     except Exception as e:
         raise ProcessingError(f"CORRUPTED_PDF: {e}") from e
-    if doc.page_count > _env_int("MAX_PDF_PAGES", 5000):
-        raise QuarantineError(f"QUARANTINED_PDF_TOO_LARGE: {doc.page_count} pages")
     try:
-        if doc.xref_length() > _env_int("MAX_PDF_OBJECTS", 200000):
+        if doc.page_count > _env_int("MAX_PDF_PAGES", 5000):
+            raise QuarantineError(f"QUARANTINED_PDF_TOO_LARGE: {doc.page_count} pages")
+        try:
+            xref_len = doc.xref_length()
+        except AttributeError:
+            xref_len = 0
+        if xref_len > _env_int("MAX_PDF_OBJECTS", 200000):
             raise QuarantineError("QUARANTINED_PDF_TOO_LARGE: too many PDF objects")
-    except AttributeError:
-        pass
-    if doc.embfile_count() > 0:
-        raise QuarantineError("QUARANTINED_EMBEDDED_FILE: PDF carries embedded files")
-    raw = data
-    for marker in (b"/JavaScript", b"/JS ", b"/Launch", b"/OpenAction", b"/AA "):
-        if marker in raw:
-            # /OpenAction alone can be a benign view setting; only treat
-            # script/launch markers as quarantine-worthy on their own.
-            if marker in (b"/JavaScript", b"/Launch"):
+        if doc.embfile_count() > 0:
+            raise QuarantineError("QUARANTINED_EMBEDDED_FILE: PDF carries embedded files")
+        for xref in range(1, xref_len):
+            try:
+                obj = doc.xref_object(xref)
+            except Exception:
+                continue
+            if _PDF_ACTIVE_RE.search(_strip_pdf_strings(obj)):
                 raise QuarantineError("QUARANTINED_ACTIVE_PDF: JavaScript/launch action")
-    if b"/JavaScript" in raw or b"/Launch" in raw:
-        raise QuarantineError("QUARANTINED_ACTIVE_PDF: JavaScript/launch action")
+            # Decompressed object-stream bodies, scanned the same way.
+            if "/ObjStm" in obj:
+                try:
+                    stream = doc.xref_stream(xref) or b""
+                except Exception:
+                    stream = b""
+                if _PDF_ACTIVE_RE.search(_strip_pdf_strings(stream.decode("latin-1", "ignore"))):
+                    raise QuarantineError(
+                        "QUARANTINED_ACTIVE_PDF: JavaScript/launch action in object stream"
+                    )
+        if data:
+            eof = data.rfind(b"%%EOF")
+            tail = data[eof + 5 :] if eof != -1 else b""
+            if tail.strip() and _PDF_ACTIVE_RE.search(
+                _strip_pdf_strings(tail.decode("latin-1", "ignore"))
+            ):
+                raise QuarantineError("QUARANTINED_ACTIVE_PDF: active content appended after %%EOF")
+    finally:
+        doc.close()
 
 
 def _guard_image(data: bytes) -> None:
@@ -1154,7 +1500,7 @@ def _guard_image(data: bytes) -> None:
         raise QuarantineError(f"QUARANTINED_IMAGE_BOMB: {frames} frames")
 
 
-def security_scan(filename: str, data: bytes) -> None:
+def security_scan(filename: str, data: bytes, source_path=None) -> None:
     """Upload guard: run before any parsing/OCR. Raises QuarantineError
     for suspicious files (status=quarantined, never processed) and
     ProcessingError for corrupt/mismatched files."""
@@ -1167,21 +1513,21 @@ def security_scan(filename: str, data: bytes) -> None:
     elif ext == ".csv":
         _guard_csv(data)
     elif ext == ".pdf":
-        _guard_pdf(data)
+        _guard_pdf(data, source_path=source_path)
     elif ext in (".jpg", ".jpeg", ".png", ".tiff", ".tif"):
         _guard_image(data)
 
 
-def process_document(filename: str, data: bytes) -> tuple[str, dict]:
+def process_document(filename: str, data: bytes, source_path=None) -> tuple[str, dict]:
     """Dispatch by extension (after magic-byte sniffing) to the right pipeline."""
     ext = os.path.splitext(filename)[1].lower()
     if ext not in SUPPORTED:
         raise ProcessingError(f"UNSUPPORTED_TYPE: {ext or filename}")
-    if not data:
+    if not data and not source_path:
         raise ProcessingError("EMPTY_FILE")
-    security_scan(filename, data)
+    security_scan(filename, data, source_path=source_path)
     if ext == ".pdf":
-        return process_pdf(data)
+        return process_pdf(data, source_path=source_path)
     if ext in (".xlsx", ".xls", ".csv"):
         return process_spreadsheet(data, ext)
     text, meta = _ocr_image(data)
@@ -1202,7 +1548,7 @@ _INVOICE_NO_RE = re.compile(
 _TOTAL_RE = re.compile(
     r"(?im)^\s*(?:grand\s*total|total(?:\s*(?:due|amount|payable))?|amount\s*(?:payable|due)|"
     r"সর্বমোট|মোট(?:\s*টাকা)?|পরিশোধযোগ্য)\s*[:#]?\s*(?:৳|Tk\.?|BDT|\$|USD|€|EUR|£|GBP)?\s*"
-    r"[-+]?\d[\d,]*(?:\.\d{1,2})?"
+    r"[-+]?(?:\d{1,3}(?:[., ]\d{3})+(?:[.,]\d{1,3})?|\d+(?:[.,]\d{1,3})?)"
 )
 _HEADING_RE = re.compile(r"(?i)^\s*(?:tax\s+)?(?:invoice|bill|receipt|ইনভয়েস|চালান|বিল)\s*$")
 
@@ -1220,10 +1566,12 @@ def split_text_into_invoices(text: str) -> list[str]:
     """Split text holding several invoices into one chunk per invoice.
 
     Boundary evidence: a *different* invoice number after the current
-    chunk already has a total (or another invoice number). A repeated
-    same number (page header on a multi-page single invoice) never
-    splits. The boundary backs up to an "Invoice" heading / supplier
-    line directly above the new number when present.
+    chunk already has a total. A reference like "Previous Bill No:"
+    before any total never splits (the old ``or len(seen) >= 1``
+    condition was a tautology that split on any second number). A
+    repeated same number (page header on a multi-page single invoice)
+    never splits. The boundary backs up to an "Invoice" heading /
+    supplier line directly above the new number when present.
     """
     lines = (text or "").splitlines()
     starts: list[int] = []
@@ -1231,12 +1579,7 @@ def split_text_into_invoices(text: str) -> list[str]:
     chunk_has_total = False
     for i, line in enumerate(lines):
         nums = _invoice_numbers_in(line)
-        if (
-            nums
-            and seen_numbers
-            and nums[0] not in seen_numbers
-            and (chunk_has_total or len(seen_numbers) >= 1)
-        ):
+        if nums and seen_numbers and nums[0] not in seen_numbers and chunk_has_total:
             # New invoice starts here; back up over a heading line.
             start = i
             j = i - 1
@@ -1344,36 +1687,22 @@ def _register_header(cells: list[str]) -> dict[int, str] | None:
 
 
 def _sheet_rows(data: bytes, ext: str):
-    import pandas as pd
-
-    try:
-        if ext == ".csv":
-            return {
-                "csv": pd.read_csv(io.BytesIO(data), dtype=str, keep_default_na=False, header=None)
-            }
-        return pd.read_excel(
-            io.BytesIO(data), sheet_name=None, dtype=str, keep_default_na=False, header=None
-        )
-    except Exception as e:
-        raise ProcessingError(f"CORRUPTED_SPREADSHEET: {e}") from e
+    """{sheet: [[cell, ...], ...]} — see _load_sheets for the rules."""
+    return _load_sheets(data, ext)[0]
 
 
-def spreadsheet_parts(data: bytes, ext: str) -> list[dict] | None:
+def spreadsheet_parts(data: bytes, ext: str, _loaded=None) -> list[dict] | None:
     """Register sheets -> one part per data row; None if not a register.
 
     The header row is column metadata, never data (the old bug produced
     invoice_number="Date"). Values are copied verbatim; empty cells stay
     absent (null downstream), never invented.
     """
-    sheets = _sheet_rows(data, ext)
+    sheets, sheet_meta = _loaded if _loaded is not None else _load_sheets(data, ext)
     parts: list[dict] = []
     found_register = False
-    for name, df in sheets.items():
-        rows = (
-            [[str(c).strip() for c in row] for row in df.itertuples(index=False, name=None)]
-            if len(df)
-            else []
-        )
+    for name, sheet_rows in sheets.items():
+        rows = [[str(c).strip() for c in row] for row in sheet_rows]
         header_idx, mapping = None, None
         for i, cells in enumerate(rows[:10]):  # header may sit under a title row
             mapping = _register_header(cells)
@@ -1414,6 +1743,11 @@ def spreadsheet_parts(data: bytes, ext: str) -> list[dict] | None:
                             "sheet": name,
                             "register_row": r + 1,
                             "sheets": [name],
+                            **(
+                                {"hidden_sheets": sheet_meta["hidden_sheets"]}
+                                if sheet_meta.get("hidden_sheets")
+                                else {}
+                            ),
                         },
                     }
                 )
@@ -1421,7 +1755,12 @@ def spreadsheet_parts(data: bytes, ext: str) -> list[dict] | None:
 
 
 def process_document_parts(
-    filename: str, data: bytes, progress_cb=None, cached_pages=None, page_cb=None
+    filename: str,
+    data: bytes,
+    progress_cb=None,
+    cached_pages=None,
+    page_cb=None,
+    source_path=None,
 ) -> list[dict]:
     """Process a file into one part per invoice it contains.
 
@@ -1433,22 +1772,27 @@ def process_document_parts(
     ext = os.path.splitext(filename)[1].lower()
     if ext not in SUPPORTED:
         raise ProcessingError(f"UNSUPPORTED_TYPE: {ext or filename}")
-    if not data:
+    if not data and not source_path:
         raise ProcessingError("EMPTY_FILE")
-    security_scan(filename, data)
+    security_scan(filename, data, source_path=source_path)
     if ext in (".xlsx", ".xls", ".csv"):
-        parts = spreadsheet_parts(data, ext)
+        loaded = _load_sheets(data, ext)  # parse once, reuse below (BUG-09)
+        parts = spreadsheet_parts(data, ext, _loaded=loaded)
         if parts:
             for i, part in enumerate(parts):
                 part["meta"].update(
                     part_index=i + 1, part_total=len(parts), split_reason="register_row"
                 )
             return parts
-        text, meta = process_spreadsheet(data, ext)
+        text, meta = process_spreadsheet(data, ext, _loaded=loaded)
         return [{"text": text, "meta": {**meta, "part_index": 1, "part_total": 1}}]
     if ext == ".pdf":
         text, meta = process_pdf(
-            data, progress_cb=progress_cb, cached_pages=cached_pages, page_cb=page_cb
+            data,
+            progress_cb=progress_cb,
+            cached_pages=cached_pages,
+            page_cb=page_cb,
+            source_path=source_path,
         )
         page_texts = meta.pop("page_texts", None)
         # Page-aware split first: group consecutive pages per invoice so a
@@ -1492,9 +1836,16 @@ def _split_pages(page_texts: list[str]) -> list[str]:
 
 
 def _parts_from_chunks(chunks: list[str], meta: dict, reason: str) -> list[dict]:
+    # PERF-02: never copy a per-page ocr_passes list into every child;
+    # children carry the pass summary counts only.
+    base = dict(meta)
+    passes = base.pop("ocr_passes", None)
+    if passes is not None and "ocr_pass_summary" not in base:
+        base["ocr_pass_summary"] = _pass_summary(passes)
+        base["ocr_passes_tried"] = len(passes)
     parts = []
     for i, chunk in enumerate(chunks):
-        m = dict(meta)
+        m = dict(base)
         m.update(part_index=i + 1, part_total=len(chunks))
         if len(chunks) > 1:
             m["split_reason"] = reason

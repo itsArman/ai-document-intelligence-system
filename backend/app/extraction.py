@@ -7,20 +7,38 @@ key — see llm_local.py).
 """
 
 import logging
+import math
 import re
 from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 log = logging.getLogger("docintel.extraction")
 
-# Money token: thousand separators (comma or space), optional decimals, and
-# safe OCR digit confusions inside the token (O->0, l/I/|->1). The token must
-# start and end with a digit-like character so labels are never swallowed.
+# Money token: thousand separators (comma, dot or space), 1-3 decimal
+# places, European decimal comma (1.234,56 / 1234,56 / 150,50), Indian
+# lakh grouping (1,00,000.00), and safe OCR digit confusions inside the
+# token (O->0, l/I/|->1). Alternation order disambiguates: US grouping
+# (1,234.56) and European grouping (1.234,56) are tried before a bare
+# decimal-comma / decimal-point number, so 150,500 stays a grouped
+# integer while 1234,56 is a decimal-comma amount. A single dot group
+# (1.234) is a 3-decimal price, not European thousands — that needs a
+# decimal comma or at least two dot groups (1.234.567).
 _DIGIT = r"[0-9OIl]"
-MONEY = (
-    rf"[-+]?\d{{1,3}}(?:,\d{{3}})+(?:\.\d{{2}})?"
-    rf"|[-+]?\d{{1,3}}(?: \d{{3}})+(?:\.\d{{2}})?"
-    rf"|[-+]?{_DIGIT}[\dOIl]*(?:\.\d{{2}})?"
-)
+_MONEY_ALTS = [
+    r"[-+]?\d{1,3}(?:,\d{3})+(?:\.\d{1,3})?",  # 1,234 / 1,234.56
+    r"[-+]?\d{1,2}(?:,\d{2})+,\d{3}(?:\.\d{1,3})?",  # 1,00,000.00
+    r"[-+]?\d{1,3}(?:\.\d{3})+,\d{1,3}",  # 1.234,56
+    r"[-+]?\d{1,3}(?:\.\d{3}){2,}",  # 1.234.567
+    r"[-+]?\d{1,3}(?: \d{3})+(?:[.,]\d{1,3})?",  # 1 234,56
+    r"[-+]?\d{4,},\d{3}",  # 1234,567 (decimal comma, not grouping)
+    r"[-+]?\d+,\d{1,2}(?!\d)",  # 150,50 / 1234,5
+    rf"[-+]?{_DIGIT}[\dOIl]*(?:\.\d{{1,3}})?",  # 150.5 / 10.125 / OCR digits
+]
+MONEY = "|".join(_MONEY_ALTS)
+# Line-item cells: no space-thousands alternative — in a table row the
+# space is the column separator ("Widget 2 150,50" is qty 2, price
+# 150.50, not one amount 2150.50).
+_CELL_MONEY = "|".join(alt for alt in _MONEY_ALTS if " \\d" not in alt)
 
 # Currency prefix; also OCR misreads of ৳ glued to the amount ("t160.00"
 # from RapidOCR, "$160.00"/"৮160.00"/"চ0" from Tesseract ben+eng).
@@ -43,19 +61,65 @@ _NEXT_LABEL = (
 
 
 def _num(s):
-    """Parse a money/number string; None if unparseable. Never guesses."""
-    if s is None:
+    """Parse a money/number string; None if unparseable. Never guesses.
+
+    Locale-aware: the rightmost separator decides. ``1.234,56`` and
+    ``1234,56`` / ``150,50`` are European decimal-comma amounts,
+    ``1,234.56`` / ``1,00,000.00`` are grouped, ``150.5`` / ``10.125``
+    keep 1-3 decimal places. Money math is Decimal ROUND_HALF_UP to
+    2 places. bool / NaN / Infinity are rejected, never coerced.
+    """
+    if s is None or isinstance(s, bool):
         return None
+    if isinstance(s, (int, float, Decimal)):
+        if isinstance(s, float) and not math.isfinite(s):
+            return None
+        try:
+            dec = Decimal(str(s))
+        except InvalidOperation:
+            return None
+        if not dec.is_finite():
+            return None
+        return float(dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
     t = str(s).strip()
     t = re.sub(r"(?i)^(৳|tk\.?|bdt|\$|usd|€|eur|£|gbp|₹|inr)\s*", "", t)
-    t = t.replace(",", "").replace(" ", "")
+    t = t.replace("\u00a0", "").replace(" ", "")
     # OCR digit confusions, only inside an otherwise numeric token
-    if re.fullmatch(r"[-+]?[\dOIl.]+", t):
+    if re.fullmatch(r"[-+]?[\dOIl.,]+", t):
         t = t.translate(str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1", "|": "1"}))
-    try:
-        return round(float(t), 2)
-    except ValueError:
+    if not re.fullmatch(r"[-+]?\d[\d.,]*", t):
         return None
+    sign = ""
+    if t[:1] in "+-":
+        sign, t = ("-" if t[0] == "-" else ""), t[1:]
+    if not t or t[-1] in ".,":
+        return None
+    has_dot, has_comma = "." in t, "," in t
+    if has_dot and has_comma:
+        # Rightmost separator is the decimal mark; the other groups.
+        if t.rfind(",") > t.rfind("."):
+            t = t.replace(".", "").replace(",", ".")
+        else:
+            t = t.replace(",", "")
+    elif has_comma:
+        parts = t.split(",")
+        if len(parts) == 2 and (len(parts[1]) <= 2 or len(parts[0]) > 3 or len(parts[1]) > 3):
+            t = parts[0] + "." + parts[1]  # decimal comma: 150,50 / 1234,567
+        elif len(parts) > 2 and len(parts[-1]) <= 2:
+            t = "".join(parts[:-1]) + "." + parts[-1]  # 1,234,56
+        else:
+            t = t.replace(",", "")  # grouping: 1,234 / 1,00,000
+    elif has_dot and t.count(".") > 1:
+        parts = t.split(".")
+        if all(len(p) == 3 for p in parts[1:]):
+            t = t.replace(".", "")  # European grouping: 1.234.567
+        else:
+            t = "".join(parts[:-1]) + "." + parts[-1]
+    try:
+        dec = Decimal(sign + t)
+    except InvalidOperation:
+        return None
+    return float(dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def _field(value, confidence, source):
@@ -299,11 +363,12 @@ _ITEM_LABELS = (
     "উপমোট",
 )
 
-# A numeric table cell: optional currency, thousand separators, optional
-# decimals (prices are often whole taka: "750", not only "750.00"), OCR
-# digit confusions tolerated inside the token.
-_CELL = rf"(?:{_CUR}\s*)?[-+]?{_DIGIT}[\dOIl,]*(?:\.\d{{1,2}})?"
-_QTY = rf"[-+]?{_DIGIT}[\dOIl,]*(?:\.\d{{1,3}})?"
+# A numeric table cell: optional currency plus the full MONEY token, so
+# European amounts (1.234,56 / 150,50) and 1-3 decimal prices (10.125)
+# parse in line items exactly as in labelled totals. Prices are often
+# whole taka ("750", not only "750.00"); OCR digit confusions tolerated.
+_CELL = rf"(?:{_CUR}\s*)?(?:{_CELL_MONEY})"
+_QTY = rf"[-+]?{_DIGIT}[\dOIl]*(?:[.,]\d{{1,3}})?"
 # Item names: Latin or Bangla, may contain digits/units/punctuation
 # ("Cotton Shirt (Blue)", "Rice & Oil 5kg", "চাল ৫ কেজি" after digit
 # normalisation). Must start with a letter so dates/ids never qualify.
@@ -353,7 +418,15 @@ def _header_columns(line: str) -> list[str] | None:
     return [col for _, col in sorted(found)]
 
 
-def extract_line_items(text: str) -> list[dict]:
+_CREDIT_NOTE_RE = re.compile(r"(?i)\bcredit\s*(?:note|memo)\b|ক্রেডিট\s*নোট")
+
+
+def is_credit_note_text(text: str) -> bool:
+    """True when the document declares itself a credit note/memo."""
+    return bool(_CREDIT_NOTE_RE.search(text or ""))
+
+
+def extract_line_items(text: str, allow_negative: bool = False) -> list[dict]:
     """Parse line items with their names, in every common invoice layout:
 
     - ``Widget A | 2 | 50.00 | 100.00`` (pipe / OCR-mangled separators,
@@ -383,9 +456,9 @@ def extract_line_items(text: str) -> list[dict]:
             not desc
             or len(desc) < 2
             or amt is None
-            or amt < 0
-            or (qty is not None and not 0 < qty <= 100000)
-            or (price is not None and price < 0)
+            or (amt < 0 and not allow_negative)
+            or (qty is not None and not (0 < abs(qty) <= 100000 and (qty > 0 or allow_negative)))
+            or (price is not None and price < 0 and not allow_negative)
             or low in _ITEM_LABELS
             or any(low.startswith(lbl + ":") for lbl in _ITEM_LABELS)
             or ":" in desc
@@ -504,7 +577,9 @@ def extract_line_items(text: str) -> list[dict]:
                 if len(nums) == 3:
                     add(m.group(1), nums[0], nums[1], nums[2])
                     continue
-                if len(nums) == 2 and (in_block or "." in line or re.search(r"[৳$€£₹]", line)):
+                if len(nums) == 2 and (
+                    in_block or re.search(r"[.,]\d", line) or re.search(r"[৳$€£₹]", line)
+                ):
                     if add_nums(m.group(1), nums, columns if in_block else None):
                         continue
                 if len(nums) == 1 and (in_block or re.search(r"[৳$€£₹]", line)):
@@ -659,11 +734,14 @@ def llm_fallback(text: str, missing_fields: list[str]) -> dict:
     return grounded
 
 
-def extract_invoice(text: str) -> dict:
+def extract_invoice(text: str, use_llm: bool = True) -> dict:
     """Extract structured invoice fields from text.
 
     Returns flat field values plus ``line_items`` and ``_field_meta``
     (per-field value/confidence/source). Missing fields are None.
+    ``use_llm=False`` is the rules-only path: OCR pass scoring uses it
+    so scoring many passes never calls the local LLM (BUG-01); the one
+    real extraction per document may still use it.
     """
     # ৳ misread as Bangla ৮ glued to Latin digits ("৮160.00") — restore the
     # currency sign before digit normalisation would turn it into 8160.
@@ -682,7 +760,9 @@ def extract_invoice(text: str) -> dict:
             elif name in ("invoice_date", "due_date"):
                 value = _normalise_date(raw)
             elif name == "currency":
-                value = raw.upper() if raw.upper() in ("USD", "EUR", "GBP", "BDT", "INR") else None
+                from .validation import ISO_CURRENCIES
+
+                value = raw.upper() if raw.upper() in ISO_CURRENCIES else None
             elif name in (
                 "supplier_name",
                 "customer_name",
@@ -726,7 +806,8 @@ def extract_invoice(text: str) -> dict:
         else:
             if re.search(r"\bTk\.?\s*[\d,]", text) or "টাকা" in text:
                 fields["currency"] = _field("BDT", 0.80, "currency_symbol")
-    items = extract_line_items(text)
+    credit_note = is_credit_note_text(text)
+    items = extract_line_items(text, allow_negative=credit_note)
     # Structured LLM stage (auto-detected local Ollama): only for
     # missing / low-confidence fields, so clean labelled invoices stay fast;
     # grounded values only, never overwrites a rule-extracted value.
@@ -746,13 +827,17 @@ def extract_invoice(text: str) -> dict:
         )
         if fields[k]["value"] is None or fields[k]["confidence"] < 0.9
     ]
-    llm_info = {
-        "status": "not_needed"
-        if llm_local.enabled()
-        else f"unavailable:{llm_local.status()['reason']}",
-        "model": llm_local.model_name(),
-    }
-    if llm_local.enabled() and ask:
+    if not use_llm:
+        # Rules-only (OCR scoring): do not even probe Ollama status.
+        llm_info = {"status": "skipped", "reason": "use_llm_false", "model": llm_local.model_name()}
+    else:
+        llm_info = {
+            "status": "not_needed"
+            if llm_local.enabled()
+            else f"unavailable:{llm_local.status()['reason']}",
+            "model": llm_local.model_name(),
+        }
+    if use_llm and llm_local.enabled() and ask:
         outcome = llm_local.query_llm(text, ask)
         filled, rejected, conflicts = [], [], []
         for k in ask:
@@ -778,6 +863,10 @@ def extract_invoice(text: str) -> dict:
             "conflict_fields": conflicts,
         }
     result = {k: v["value"] for k, v in fields.items()}
+    if credit_note:
+        # Flag only when present: validation allows negative amounts on
+        # a declared credit note, never on an ordinary invoice.
+        result["is_credit_note"] = True
     # Item rows are line_items, not dynamic fields ("Cleaning Kit K: 10"
     # from a flattened spreadsheet row must not duplicate as a field).
     item_names = [i["description"].lower() for i in items]

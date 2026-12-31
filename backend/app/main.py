@@ -17,9 +17,11 @@ for destructive actions/exports, structured errors with no internal leaks.
 import asyncio
 import csv
 import hashlib
+import hmac
 import io
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -28,8 +30,10 @@ import uuid
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from datetime import date
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
-from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -64,6 +68,9 @@ for _handler in logging.getLogger().handlers:
 
 MAX_UPLOAD_BYTES = int(float(os.getenv("MAX_UPLOAD_MB", "200")) * 1024 * 1024)
 MAX_FILES = int(os.getenv("MAX_FILES_PER_UPLOAD", "2000"))
+# SEC-02: hard cap on one upload *batch* (MAX_FILES x MAX_UPLOAD_BYTES
+# was a meaningless 400 GB). Split larger ingests into batches or raise.
+MAX_BATCH_UPLOAD_BYTES = int(float(os.getenv("MAX_BATCH_UPLOAD_MB", "1024")) * 1024 * 1024)
 RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MINUTE", "1200"))
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", os.path.join(os.path.dirname(__file__), "..", "uploads"))
 WORKER_CONCURRENCY = max(
@@ -96,7 +103,7 @@ async def _lifespan(_app):
 app = FastAPI(
     lifespan=_lifespan,
     title="Document Intelligence API",
-    version="2.0.0",
+    version="2.2.0",  # synced with CHANGELOG.md (DOC-01)
     description="Upload invoices (PDF/JPG/PNG/TIFF/XLSX/XLS/CSV), extract "
     "structured fields, validate, search and correct. Missing "
     "fields are null, never invented; uncertain records are "
@@ -149,19 +156,22 @@ async def guard(request: Request, call_next):
         and request.url.path not in ("/health", "/ready")
         and request.method != "OPTIONS"
     ):
-        import hmac
-
         provided = request.headers.get("x-api-key") or (
             request.headers.get("authorization", "").removeprefix("Bearer ").strip()
         )
-        if not AUTH_API_KEY or not hmac.compare_digest(provided, AUTH_API_KEY):
+        # SEC-02: compare as UTF-8 bytes — compare_digest(str, str) raises
+        # TypeError on non-ASCII input, turning a bad key into a 500.
+        if not AUTH_API_KEY or not hmac.compare_digest(
+            provided.encode("utf-8", "surrogatepass"),
+            AUTH_API_KEY.encode("utf-8", "surrogatepass"),
+        ):
             db.record_audit("auth_failed", client_ip(request, TRUST_PROXY), request.url.path)
             return _guard_error(401, "UNAUTHORIZED", "valid API key required", request_id)
     length = request.headers.get("content-length")
     if length and length.isdigit():
         size = int(length)
         cap = (
-            MAX_FILES * MAX_UPLOAD_BYTES + 10 * 1024 * 1024
+            MAX_BATCH_UPLOAD_BYTES + 10 * 1024 * 1024
             if request.url.path == "/documents/upload"
             else MAX_JSON_BYTES
         )
@@ -170,6 +180,11 @@ async def guard(request: Request, call_next):
     if request.url.path not in ("/health", "/ready", "/documents/upload") and RATE_LIMIT > 0:
         ip = client_ip(request, TRUST_PROXY)
         now = time.time()
+        # SEC-03: evict stale IPs so _hits cannot grow without bound
+        # under IP churn (one deque per source IP, kept forever before).
+        if len(_hits) > 4096:
+            for stale in [k for k, w in _hits.items() if not w or w[-1] < now - 60]:
+                del _hits[stale]
         window = _hits[ip]
         while window and window[0] < now - 60:
             window.popleft()
@@ -234,15 +249,39 @@ def _stored_path(doc_id: str, filename: str) -> str:
     return os.path.join(UPLOAD_DIR, doc_id + os.path.splitext(filename)[1].lower())
 
 
-def _finalise_part(doc_id: str, text: str, meta: dict, digest: str) -> None:
-    """Extract -> validate -> cross-verify -> advisory AI -> store one part."""
-    result = extract_invoice(text)
-    errors = validate(result, db.invoice_numbers(exclude_id=doc_id))
-    number = result.get("invoice_number")
-    if number:  # PDF-PDF / PDF-Excel cross-verification, same invoice no.
-        for other in db.documents_by_invoice(number, exclude_id=doc_id):
-            if other.get("result"):
-                errors += cross_verify(other["result"], result)
+# --- Cross-verification (BUG-05/BUG-07) --------------------------------------
+# One shared validate+cross-verify path for finalise AND manual correction,
+# so a correction can never silently drop CROSS_VERIFY_MISMATCH or the
+# page/frame flags. Check-and-write runs under one lock so two workers
+# finishing a PDF/Excel pair concurrently cannot miss each other, and the
+# counterpart document is updated too (bidirectional).
+_cross_verify_lock = threading.RLock()
+_META_FLAG_CODES = ("FRAMES_TRUNCATED", "POSSIBLE_MULTI_INVOICE", "PAGES_FAILED")
+
+
+def _norm_invoice_number(value) -> str:
+    return str(value).strip().upper() if value is not None else ""
+
+
+def _file_group(file_type: str | None, filename: str | None = None) -> str:
+    ext = (file_type or os.path.splitext(filename or "")[1]).lower()
+    if ext == ".pdf":
+        return "pdf"
+    if ext in (".xlsx", ".xls", ".csv"):
+        return "spreadsheet"
+    if ext in (".jpg", ".jpeg", ".png", ".tiff", ".tif"):
+        return "image"
+    return ext.lstrip(".") or "other"
+
+
+def _pair_type(a_group: str, b_group: str) -> str:
+    return "_".join(sorted((a_group, b_group)))
+
+
+def _meta_flag_errors(meta: dict, prior_errors: list | None = None) -> list[dict]:
+    """Page/frame flags from processing meta; on correction, prior flags
+    are preserved verbatim when meta no longer carries the raw signal."""
+    errors = []
     if meta.get("frames_truncated"):
         errors.append(
             {
@@ -268,51 +307,220 @@ def _finalise_part(doc_id: str, text: str, meta: dict, digest: str) -> None:
                 "reprocess to retry failed pages",
             }
         )
+    if prior_errors:
+        have = {e.get("code") for e in errors}
+        errors += [
+            e for e in prior_errors if e.get("code") in _META_FLAG_CODES and e["code"] not in have
+        ]
+    return errors
+
+
+def _cross_errors_for(doc_id: str, result: dict, group: str, others: list[dict]) -> list[dict]:
+    """Cross-verify errors for result against already-stored documents
+    with the same invoice number. DUPLICATE_INVOICE is handled by the
+    caller (same file type only: a PDF reconciled against its Excel
+    register row is the intended pair, not a duplicate); every error
+    here carries other_doc_id + pair_type provenance.
+    """
+    errors: list[dict] = []
+    number = _norm_invoice_number(result.get("invoice_number"))
+    if not number:
+        return errors
+    for other in others:
+        other_result = other.get("result") or {}
+        if _norm_invoice_number(other_result.get("invoice_number")) != number:
+            continue
+        other_group = _file_group(other.get("file_type"), other.get("filename"))
+        pair = _pair_type(group, other_group)
+        # Normalise the number spelling on copies so a case/whitespace
+        # difference is not reported as INVOICE_NUMBER_MISMATCH.
+        a = {**other_result, "invoice_number": result.get("invoice_number")}
+        b = {**result}
+        for e in cross_verify(a, b):
+            if e.get("code") == "INVOICE_NUMBER_MISMATCH":
+                continue
+            errors.append({**e, "other_doc_id": other["id"], "pair_type": pair})
+    return errors
+
+
+def _validate_and_cross_verify(
+    doc_id: str,
+    result: dict,
+    meta: dict,
+    file_type: str | None = None,
+    filename: str | None = None,
+    prior_errors: list | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """validate() + cross-verify + meta flags. Returns (errors, others).
+
+    Caller must hold _cross_verify_lock across this + the DB write +
+    _sync_counterparts so the pair check-and-write is atomic in-process.
+    """
+    group = _file_group(file_type, filename)
+    ext = (file_type or os.path.splitext(filename or "")[1]).lower()
+    others = (
+        db.documents_by_invoice(result["invoice_number"], exclude_id=doc_id)
+        if result.get("invoice_number")
+        else []
+    )
+    others = [o for o in others if o.get("result")]
+    cross_errors = _cross_errors_for(doc_id, result, group, others)
+    # DUPLICATE_INVOICE (via validate) only when a same-file-type twin
+    # exists; pass this document's exact spelling so validate's exact
+    # membership test fires despite case differences in the twin.
+    same_type = [o for o in others if (o.get("file_type") or "").lower() == ext and ext]
+    existing = {result["invoice_number"]} if same_type and result.get("invoice_number") else set()
+    errors = validate(result, existing)
+    for e in errors:
+        if e.get("code") == "DUPLICATE_INVOICE" and same_type:
+            e["other_doc_id"] = same_type[0]["id"]
+            e["pair_type"] = _pair_type(group, group)
+    errors += cross_errors
+    errors += _meta_flag_errors(meta, prior_errors)
+    return errors, others
+
+
+def _sync_counterparts(doc_id: str, result: dict, group: str, ext: str, others: list[dict]) -> None:
+    """Bidirectional update (BUG-07): when this document gains/loses a
+    cross-verify mismatch (or same-type duplicate) against a counterpart,
+    rewrite the counterpart's errors too — the document uploaded first
+    must not stay clean when its pair arrives second, and a correction
+    that resolves a mismatch must clear both sides."""
+    for other in others:
+        other_result = other.get("result") or {}
+        if not other_result:
+            continue
+        other_group = _file_group(other.get("file_type"), other.get("filename"))
+        pair = _pair_type(group, other_group)
+        kept = [
+            e
+            for e in (other.get("errors") or [])
+            if not (
+                e.get("other_doc_id") == doc_id
+                and e.get("code") in ("CROSS_VERIFY_MISMATCH", "DUPLICATE_INVOICE")
+            )
+        ]
+        fresh = _cross_errors_for(
+            other["id"],
+            other_result,
+            other_group,
+            [{"id": doc_id, "result": result, "file_type": ext, "filename": None}],
+        )
+        if ext and (other.get("file_type") or "").lower() == ext:
+            fresh.append(
+                {
+                    "code": "DUPLICATE_INVOICE",
+                    "field": "invoice_number",
+                    "message": f"invoice {other_result.get('invoice_number')} already processed",
+                    "other_doc_id": doc_id,
+                    "pair_type": pair,
+                }
+            )
+        new_errors = kept + fresh
+        if new_errors == (other.get("errors") or []):
+            continue
+        ai = other.get("ai_decision") or {}
+        manual = needs_review(other_result, new_errors) or bool(
+            ai.get("manual_review_raised") and ai.get("status") != "stale_after_correction"
+        )
+        db.update_document(
+            other["id"],
+            validation_errors=json.dumps(new_errors),
+            manual_review=int(manual),
+        )
+
+
+def _stale_counterparts(doc_id: str, old_number, new_number, others: list[dict]) -> list[dict]:
+    """Counterparts under the *previous* invoice number (correction /
+    reprocess changed it): they must be re-synced too, or they keep a
+    CROSS_VERIFY_MISMATCH pointing at a document that no longer shares
+    their number."""
+    if not old_number or _norm_invoice_number(old_number) == _norm_invoice_number(new_number):
+        return others
+    seen = {o["id"] for o in others}
+    extra = [
+        o
+        for o in db.documents_by_invoice(old_number, exclude_id=doc_id)
+        if o.get("result") and o["id"] not in seen
+    ]
+    return others + extra
+
+
+def _finalise_part(doc_id: str, text: str, meta: dict, digest: str) -> None:
+    """Extract -> validate -> cross-verify -> advisory AI -> store one part."""
+    result = extract_invoice(text)
+    doc = db.get_document(doc_id) or {}
+    file_type, filename = doc.get("file_type"), doc.get("filename")
+    group = _file_group(file_type, filename)
+    ext = (file_type or os.path.splitext(filename or "")[1]).lower()
+    with _cross_verify_lock:
+        errors, _others = _validate_and_cross_verify(doc_id, result, meta, file_type, filename)
     rule_review = needs_review(result, errors)
     ai_decision = run_ai_decisions(get_articul8_client(), result, errors, meta, text, rule_review)
-    manual = rule_review or ai_decision["manual_review_raised"]
-    routing = ai_decision.get("routing") or {}
-    db.record_event(
-        doc_id,
-        "ai_decision",
-        json.dumps(
-            {
-                "status": ai_decision["status"],
-                "routing": routing.get("value"),
-                "probability": routing.get("probability"),
-                "abstain": routing.get("abstain"),
-                "agreement": routing.get("agreement"),
-                "document_type": (ai_decision.get("document_type") or {}).get("value"),
-                "manual_review_raised": ai_decision["manual_review_raised"],
-            }
-        ),
-    )
+    # Real embeddings for semantic search when the optional model is
+    # present; failure here must never fail the completed document.
+    # PERF-03: folded into the single update_document below (no extra
+    # history row from a separate set_embedding call).
+    embedding_json = None
+    try:
+        vec = embeddings.embed([text[:4000] + " " + json.dumps(result.get("fields") or {})])
+        if vec:
+            embedding_json = json.dumps([round(float(x), 6) for x in vec[0]])
+    except Exception:
+        log.exception("embedding failed doc=%s (document still completes)", doc_id)
+    with _cross_verify_lock:
+        # Recompute inside the lock: a counterpart may have landed while
+        # extraction/AI ran; check-and-write must be one atomic step.
+        errors, others = _validate_and_cross_verify(doc_id, result, meta, file_type, filename)
+        manual = needs_review(result, errors) or ai_decision["manual_review_raised"]
+        routing = ai_decision.get("routing") or {}
+        db.record_event(
+            doc_id,
+            "ai_decision",
+            json.dumps(
+                {
+                    "status": ai_decision["status"],
+                    "routing": routing.get("value"),
+                    "probability": routing.get("probability"),
+                    "abstain": routing.get("abstain"),
+                    "agreement": routing.get("agreement"),
+                    "document_type": (ai_decision.get("document_type") or {}).get("value"),
+                    "manual_review_raised": ai_decision["manual_review_raised"],
+                }
+            ),
+        )
+        update = dict(
+            status="completed",
+            extracted_text=text,
+            result_json=json.dumps(result),
+            validation_errors=json.dumps(errors),
+            manual_review=int(manual),
+            processing_meta=json.dumps(meta),
+            ai_decision_json=json.dumps(ai_decision),
+            content_hash=digest,
+            error=None,
+        )
+        if embedding_json is not None:
+            update["embedding_json"] = embedding_json
+        db.update_document(doc_id, **update)
+        _sync_counterparts(
+            doc_id,
+            result,
+            group,
+            ext,
+            _stale_counterparts(
+                doc_id,
+                (doc.get("result") or {}).get("invoice_number"),
+                result.get("invoice_number"),
+                others,
+            ),
+        )
     log.info(
         "job completed doc=%s manual_review=%s errors=%d ai_status=%s",
         doc_id,
         manual,
         len(errors),
         ai_decision["status"],
-    )
-    # Real embeddings for semantic search when the optional model is
-    # present; failure here must never fail the completed document.
-    try:
-        vec = embeddings.embed([text[:4000] + " " + json.dumps(result.get("fields") or {})])
-        if vec:
-            db.set_embedding(doc_id, vec[0])
-    except Exception:
-        log.exception("embedding failed doc=%s (document still completes)", doc_id)
-    db.update_document(
-        doc_id,
-        status="completed",
-        extracted_text=text,
-        result_json=json.dumps(result),
-        validation_errors=json.dumps(errors),
-        manual_review=int(manual),
-        processing_meta=json.dumps(meta),
-        ai_decision_json=json.dumps(ai_decision),
-        content_hash=digest,
-        error=None,
     )
 
 
@@ -326,13 +534,37 @@ def run_job(doc_id: str, filename: str, data: bytes | None = None) -> None:
     doc = db.get_document(doc_id)
     if doc is None:
         return  # deleted (clear-all) while queued — never recreate it
+    if doc.get("parent_id"):
+        # BUG-06: a child part shares the parent's original file;
+        # processing the child alone would overwrite it with part 1 and
+        # spawn grandchildren. Always (re)process the whole file.
+        parent = db.get_document(doc["parent_id"])
+        if parent is None:
+            db.update_document(doc_id, status="failed", error="ORIGINAL_GONE: parent deleted")
+            return
+        doc_id, filename, doc = parent["id"], parent["filename"], parent
     db.update_document(doc_id, status="processing")
     try:
         source_id = doc.get("parent_id") or doc_id
+        source_path = None
         if data is None:  # batch uploads stream to disk; read one file at a time
+            stored = _stored_path(source_id, filename)
             try:
-                with open(_stored_path(source_id, filename), "rb") as fh:
-                    data = fh.read()
+                if filename.lower().endswith(".pdf"):
+                    # PERF-02: never load a whole (up to 200MB) PDF into RAM;
+                    # hash + magic-sniff from disk, open by path downstream.
+                    h = hashlib.sha256()
+                    with open(stored, "rb") as fh:
+                        data = fh.read(65536)  # head only, for sniffing
+                        h.update(data)
+                        for chunk in iter(lambda: fh.read(1 << 20), b""):
+                            h.update(chunk)
+                    digest = h.hexdigest()
+                    source_path = stored
+                else:
+                    with open(stored, "rb") as fh:
+                        data = fh.read()
+                    digest = hashlib.sha256(data).hexdigest()
             except FileNotFoundError:
                 db.update_document(
                     doc_id,
@@ -340,7 +572,8 @@ def run_job(doc_id: str, filename: str, data: bytes | None = None) -> None:
                     error="ORIGINAL_GONE: original file no longer available",
                 )
                 return
-        digest = hashlib.sha256(data).hexdigest()
+        else:
+            digest = hashlib.sha256(data).hexdigest()
 
         def progress(partial: dict) -> None:
             current = db.get_document(doc_id)
@@ -353,20 +586,40 @@ def run_job(doc_id: str, filename: str, data: bytes | None = None) -> None:
             progress_cb=progress,
             cached_pages=db.cached_pages(doc_id) or None,
             page_cb=lambda page, text: db.save_page_text(doc_id, page, text),
+            source_path=source_path,
         )
         dupes = db.documents_by_hash(digest, exclude_id=doc_id)
-        # Create sibling part records first, finalise them, and the
-        # parent last: parent status=completed then means every part
-        # of the file is done (pollers never see a half-split file).
+        # BUG-06 idempotent reprocess: reuse existing sibling rows (in
+        # part order) instead of minting new ones every run; surplus
+        # siblings from a previously larger split are deleted after the
+        # new parts finalise. Finalise children first, parent last:
+        # parent status=completed then means every part is done.
+        existing_children = [d for d in db.siblings(doc_id) if d["id"] != doc_id]
         child_ids = {}
         for i in range(1, len(parts)):
-            child_ids[i] = db.create_document(
-                filename,
-                doc.get("size_bytes") or len(data),
-                parent_id=doc_id,
-                part_index=i + 1,
-                part_total=len(parts),
-            )
+            if i - 1 < len(existing_children):
+                child_ids[i] = existing_children[i - 1]["id"]
+                db.update_document(
+                    child_ids[i],
+                    filename=filename,
+                    size_bytes=doc.get("size_bytes")
+                    or (os.path.getsize(source_path) if source_path else len(data)),
+                    parent_id=doc_id,
+                    part_index=i + 1,
+                    part_total=len(parts),
+                    status="processing",
+                    error=None,
+                )
+            else:
+                child_ids[i] = db.create_document(
+                    filename,
+                    doc.get("size_bytes")
+                    or (os.path.getsize(source_path) if source_path else len(data)),
+                    parent_id=doc_id,
+                    part_index=i + 1,
+                    part_total=len(parts),
+                )
+        surplus = [d["id"] for d in existing_children[len(parts) - 1 :]]
         db.update_document(doc_id, part_index=1, part_total=len(parts))
         for i in [*range(1, len(parts)), 0]:
             part = parts[i]
@@ -377,6 +630,8 @@ def run_job(doc_id: str, filename: str, data: bytes | None = None) -> None:
             if i:
                 db.update_document(target, status="processing")
             _finalise_part(target, part["text"], meta, digest)
+        if surplus:
+            db.delete_documents(surplus)
     except QuarantineError as e:
         db.update_document(doc_id, status="quarantined", error=str(e), manual_review=1)
         db.record_audit("quarantined", None, f"doc={doc_id} {str(e).split(':')[0]}")
@@ -488,6 +743,7 @@ def health():
         "worker_concurrency": WORKER_CONCURRENCY,
         **performance_info(),
         "max_files_per_upload": MAX_FILES,
+        "max_batch_upload_mb": MAX_BATCH_UPLOAD_BYTES // (1024 * 1024),
     }
 
 
@@ -506,7 +762,7 @@ def ready():
     tags=["documents"],
     summary="Upload one or more documents (background processing)",
 )
-async def upload(background: BackgroundTasks, files: list[UploadFile] = File(...)):
+async def upload(files: list[UploadFile] = File(...)):
     if not files:
         raise _error(400, "NO_FILES", "at least one file is required")
     if len(files) > MAX_FILES:
@@ -528,47 +784,89 @@ async def upload(background: BackgroundTasks, files: list[UploadFile] = File(...
             )
         prepared.append((filename, ext, f))
     os.makedirs(UPLOAD_DIR, exist_ok=True)
-    created = []
-    for filename, ext, f in prepared:
-        doc_id = db.create_document(filename, 0)
-        path = _stored_path(doc_id, filename)
-        size, too_big = 0, False
-        hasher = hashlib.sha256()
-        with open(path, "wb") as fh:
-            while chunk := await f.read(1024 * 1024):
-                hasher.update(chunk)
-                size += len(chunk)
-                if size > MAX_UPLOAD_BYTES:
-                    too_big = True
-                    break
-                fh.write(chunk)
-        if too_big or size == 0:
-            os.unlink(path)
-            if len(prepared) == 1:  # single-file upload: hard error like before
+    created: list[dict] = []
+    stored_paths: dict[str, str] = {}
+    enqueued: set[str] = set()
+    batch_bytes = 0
+    try:
+        for filename, ext, f in prepared:
+            doc_id = db.create_document(filename, 0)
+            path = _stored_path(doc_id, filename)
+            stored_paths[doc_id] = path
+            size, too_big = 0, False
+            hasher = hashlib.sha256()
+            with open(path, "wb") as fh:
+                while chunk := await f.read(1024 * 1024):
+                    hasher.update(chunk)
+                    size += len(chunk)
+                    batch_bytes += len(chunk)
+                    if batch_bytes > MAX_BATCH_UPLOAD_BYTES:
+                        raise _error(
+                            413,
+                            "BATCH_TOO_LARGE",
+                            f"upload batch exceeds {MAX_BATCH_UPLOAD_BYTES // (1024 * 1024)} MB "
+                            "total (MAX_BATCH_UPLOAD_MB); split into smaller batches",
+                        )
+                    if size > MAX_UPLOAD_BYTES:
+                        too_big = True
+                        break
+                    fh.write(chunk)
+            if too_big or size == 0:
+                os.unlink(path)
+                stored_paths.pop(doc_id, None)
+                if len(prepared) == 1:  # single-file upload: hard error like before
+                    db.delete_document(doc_id)
+                    created.append({"id": doc_id, "filename": filename, "status": "failed"})
+                    enqueued.add(doc_id)  # already cleaned up above
+                    if too_big:
+                        raise _error(
+                            413,
+                            "FILE_TOO_LARGE",
+                            f"{filename}: exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit",
+                        )
+                    raise _error(400, "EMPTY_FILE", f"{filename}: file is empty")
+                db.update_document(
+                    doc_id,
+                    status="failed",
+                    size_bytes=size,
+                    error="FILE_TOO_LARGE" if too_big else "EMPTY_FILE",
+                )
+                created.append({"id": doc_id, "filename": filename, "status": "failed"})
+                continue
+            db.update_document(doc_id, size_bytes=size, content_hash=hasher.hexdigest())
+            created.append({"id": doc_id, "filename": filename, "status": "queued", "_ext": ext})
+        # Fast formats first so PDFs/spreadsheets don't wait behind slow OCR.
+        for item in sorted(
+            created, key=lambda c: c.get("_ext") in (".jpg", ".jpeg", ".png", ".tiff", ".tif")
+        ):
+            if item["status"] == "queued":
+                enqueue(item["id"])
+                enqueued.add(item["id"])
+    except BaseException:
+        # SEC-02 cleanup: client disconnect / batch-cap / disk error must
+        # not leave orphan partial files or queued-but-never-enqueued DB
+        # rows behind. Anything already enqueued is left to process.
+        for item in created:
+            if item["id"] in enqueued:
+                continue
+            path = stored_paths.get(item["id"])
+            if path:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            db.delete_document(item["id"])
+        # The file being written when the failure hit may not be in
+        # `created` yet; sweep any stored path not accounted for.
+        accounted = {c["id"] for c in created}
+        for doc_id, path in stored_paths.items():
+            if doc_id not in accounted:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
                 db.delete_document(doc_id)
-                if too_big:
-                    raise _error(
-                        413,
-                        "FILE_TOO_LARGE",
-                        f"{filename}: exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit",
-                    )
-                raise _error(400, "EMPTY_FILE", f"{filename}: file is empty")
-            db.update_document(
-                doc_id,
-                status="failed",
-                size_bytes=size,
-                error="FILE_TOO_LARGE" if too_big else "EMPTY_FILE",
-            )
-            created.append({"id": doc_id, "filename": filename, "status": "failed"})
-            continue
-        db.update_document(doc_id, size_bytes=size, content_hash=hasher.hexdigest())
-        created.append({"id": doc_id, "filename": filename, "status": "queued", "_ext": ext})
-    # Fast formats first so PDFs/spreadsheets don't wait behind slow OCR.
-    for item in sorted(
-        created, key=lambda c: c.get("_ext") in (".jpg", ".jpeg", ".png", ".tiff", ".tif")
-    ):
-        if item["status"] == "queued":
-            enqueue(item["id"])
+        raise
     for item in created:
         item.pop("_ext", None)
     return {"documents": created, "count": len(created)}
@@ -765,15 +1063,27 @@ def correct(doc_id: str, body: Correction):
     if not field or len(field) > 80 or field.startswith("_") or field in reserved:
         raise _error(400, "INVALID_FIELD", "field name must be 1-80 chars, not reserved")
     value = body.value
+    if body.action == "set" and isinstance(value, bool):
+        # BUG-02: bool is an int subclass — True must not become 1.00.
+        raise _error(400, "INVALID_VALUE", f"{field} must not be a boolean")
     if field in NUMERIC_FIELDS and value is not None and body.action == "set":
+        # BUG-02: reject NaN/Infinity (they slipped past v<0 checks and
+        # produced non-standard JSON) and round with Decimal
+        # ROUND_HALF_UP instead of binary-float round() (2.675 -> 2.68).
         try:
-            value = round(float(value), 2)
-        except (TypeError, ValueError):
+            dec = Decimal(str(value).strip())
+        except (InvalidOperation, ValueError, AttributeError):
             raise _error(400, "INVALID_VALUE", f"{field} must be a number") from None
+        if not dec.is_finite():
+            raise _error(400, "INVALID_VALUE", f"{field} must be a finite number")
+        value = float(dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    elif body.action == "set" and isinstance(value, float) and not math.isfinite(value):
+        raise _error(400, "INVALID_VALUE", f"{field} must be a finite number")
     d = db.get_document(doc_id)
     if not d or not d.get("result"):
         raise _error(404, "NOT_FOUND", "no result to correct")
     result = d["result"]
+    old_invoice_number = result.get("invoice_number")
     extra = result.setdefault("extra_fields", {})
     if field in CORRECTABLE:
         old = result.get(field)
@@ -800,25 +1110,44 @@ def correct(doc_id: str, body: Correction):
         **{k: result[k] for k in CORRECTABLE if result.get(k) is not None},
         **extra,
     }
-    errors = validate(result, db.invoice_numbers(exclude_id=doc_id))
-    # The advisory AI decision described the pre-correction values; mark it
-    # stale rather than presenting it as current (reprocess to re-run it).
-    stale_ai = None
-    if d.get("ai_decision"):
-        stale_ai = json.dumps(
-            {
-                **d["ai_decision"],
-                "status": "stale_after_correction",
-                "manual_review_raised": False,
-            }
+    # BUG-05/07: re-run the SAME validate+cross-verify+meta-flag path as
+    # finalise (preserving CROSS_VERIFY_MISMATCH and page/frame flags),
+    # update counterparts bidirectionally, all under the cross-verify
+    # lock so check-and-write cannot race a concurrent finalise.
+    with _cross_verify_lock:
+        errors, others = _validate_and_cross_verify(
+            doc_id,
+            result,
+            d.get("meta") or {},
+            d.get("file_type"),
+            d.get("filename"),
+            prior_errors=d.get("errors") or [],
         )
-    db.update_document(
-        doc_id,
-        result_json=json.dumps(result),
-        validation_errors=json.dumps(errors),
-        manual_review=int(needs_review(result, errors)),
-        ai_decision_json=stale_ai,
-    )
+        # The advisory AI decision described the pre-correction values;
+        # mark it stale rather than presenting it as current.
+        stale_ai = None
+        if d.get("ai_decision"):
+            stale_ai = json.dumps(
+                {
+                    **d["ai_decision"],
+                    "status": "stale_after_correction",
+                    "manual_review_raised": False,
+                }
+            )
+        db.update_document(
+            doc_id,
+            result_json=json.dumps(result),
+            validation_errors=json.dumps(errors),
+            manual_review=int(needs_review(result, errors)),
+            ai_decision_json=stale_ai,
+        )
+        _sync_counterparts(
+            doc_id,
+            result,
+            _file_group(d.get("file_type"), d.get("filename")),
+            (d.get("file_type") or "").lower(),
+            _stale_counterparts(doc_id, old_invoice_number, result.get("invoice_number"), others),
+        )
     db.record_event(
         doc_id,
         "correction",
@@ -836,20 +1165,35 @@ def correct(doc_id: str, body: Correction):
     tags=["documents"],
     summary="Reprocess a document from its stored original file",
 )
-def reprocess(doc_id: str, background: BackgroundTasks):
+def reprocess(doc_id: str, fresh: bool = Query(False)):
+    """Reprocess from the stored original. Child parts redirect to their
+    parent (the whole file is re-split idempotently, BUG-06);
+    ?fresh=true drops the per-page OCR cache first so pages are
+    re-OCR'd instead of resumed from cache."""
     d = db.get_document(doc_id)
     if not d:
         raise _error(404, "NOT_FOUND", "document not found")
-    source_id = d.get("parent_id") or doc_id
-    path = _stored_path(source_id, d["filename"])
+    target_id = d.get("parent_id") or doc_id
+    target = db.get_document(target_id) if target_id != doc_id else d
+    if target is None:
+        raise _error(410, "ORIGINAL_GONE", "original file no longer available")
+    path = _stored_path(target_id, target["filename"])
     if not os.path.exists(path):  # legacy MVP naming fallback
-        legacy = os.path.join(UPLOAD_DIR, source_id + "_" + d["filename"])
+        legacy = os.path.join(UPLOAD_DIR, target_id + "_" + target["filename"])
         path = legacy if os.path.exists(legacy) else path
     if not os.path.exists(path):
         raise _error(410, "ORIGINAL_GONE", "original file no longer available")
-    db.update_document(doc_id, status="queued", error=None)
-    enqueue(doc_id)
-    return {"id": doc_id, "status": "queued"}
+    if fresh:
+        db.clear_page_cache(target_id)
+    db.update_document(target_id, status="queued", error=None)
+    for sibling in db.siblings(target_id):
+        if sibling["id"] != target_id:
+            db.update_document(sibling["id"], status="queued", error=None)
+    enqueue(target_id)
+    out = {"id": target_id, "status": "queued", "fresh": bool(fresh)}
+    if target_id != doc_id:
+        out["redirected_from"] = doc_id
+    return out
 
 
 def _remove_originals(rows: list[dict]) -> int:
@@ -1050,17 +1394,112 @@ def export(
 @app.get(
     "/search",
     tags=["search"],
-    summary="Keyword or semantic search (embeddings if available, else TF-IDF labelled)",
+    summary="Keyword/semantic search with structured filters "
+    "(date_from/to, min/max_total, supplier, currency, invoice_number)",
 )
 def search(
-    q: str = Query(..., min_length=1, max_length=200),
+    q: str = Query("", max_length=200),
     mode: str = Query("keyword", pattern="^(keyword|semantic)$"),
+    date_from: str | None = Query(None, description="invoice_date >= YYYY-MM-DD"),
+    date_to: str | None = Query(None, description="invoice_date <= YYYY-MM-DD"),
+    min_total: float | None = Query(None),
+    max_total: float | None = Query(None),
+    supplier: str | None = Query(None, max_length=200),
+    currency: str | None = Query(None, max_length=10),
+    invoice_number: str | None = Query(None, max_length=100),
+    limit: int = Query(500, ge=1, le=5000),
 ):
-    docs = [d for d in db.list_documents(limit=5000) if d["status"] == "completed"]
+    # GAP-02 structured filters. q is optional when filters are given.
+    for name, value in (("date_from", date_from), ("date_to", date_to)):
+        if value:
+            try:
+                date.fromisoformat(value)
+            except ValueError:
+                raise _error(400, "INVALID_FILTER", f"{name} must be YYYY-MM-DD") from None
+    if date_from and date_to and date_from > date_to:
+        raise _error(400, "INVALID_FILTER", "date_from must not be after date_to")
+    for name, value in (("min_total", min_total), ("max_total", max_total)):
+        if value is not None and not math.isfinite(value):
+            raise _error(400, "INVALID_FILTER", f"{name} must be a finite number")
+    if min_total is not None and max_total is not None and min_total > max_total:
+        raise _error(400, "INVALID_FILTER", "min_total must not exceed max_total")
+    filters = {
+        "date_from": date_from,
+        "date_to": date_to,
+        "min_total": min_total,
+        "max_total": max_total,
+        "supplier": supplier,
+        "currency": currency.upper() if currency else None,
+        "invoice_number": invoice_number,
+    }
+
+    def structured_ok(d: dict) -> bool:
+        r = d.get("result") or {}
+        if date_from or date_to:
+            inv_date = str(r.get("invoice_date") or "")[:10]
+            if not inv_date:
+                return False
+            if date_from and inv_date < date_from:
+                return False
+            if date_to and inv_date > date_to:
+                return False
+        if min_total is not None or max_total is not None:
+            total = r.get("total")
+            if isinstance(total, bool) or not isinstance(total, (int, float)):
+                return False
+            if not math.isfinite(total):
+                return False
+            if min_total is not None and total < min_total:
+                return False
+            if max_total is not None and total > max_total:
+                return False
+        if supplier and supplier.casefold() not in str(r.get("supplier_name") or "").casefold():
+            return False
+        if currency and str(r.get("currency") or "").upper() != currency.upper():
+            return False
+        if invoice_number and _norm_invoice_number(r.get("invoice_number")) != _norm_invoice_number(
+            invoice_number
+        ):
+            return False
+        return True
+
+    # SQL prefilter (status + invoice column + LIKE) then exact checks.
+    candidates = db.search_candidates(
+        q=q if mode == "keyword" else "",
+        invoice_number=invoice_number,
+        supplier=supplier,
+        currency=currency,
+    )
+    docs = [d for d in candidates if structured_ok(d)]
     if mode == "semantic" and docs:
-        query_vec = embeddings.embed([q])
+        query_vec = embeddings.embed([q]) if q else []
         stored = db.embeddings() if query_vec else {}
-        if query_vec and stored:
+        if query_vec:
+            # GAP-02 missing-embedding fallback: backfill embeddings for
+            # documents processed before embeddings existed (or while the
+            # model was unavailable) instead of silently dropping them
+            # from semantic results.
+            missing = [d for d in docs if d["id"] not in stored]
+            if missing:
+                try:
+                    vecs = embeddings.embed(
+                        [
+                            (d.get("extracted_text") or "")[:4000]
+                            + " "
+                            + json.dumps((d.get("result") or {}).get("fields") or {})
+                            for d in missing
+                        ]
+                    )
+                except Exception:
+                    vecs = []
+                    log.exception("embedding backfill failed; TF-IDF fallback for missing docs")
+                for d, vec in zip(missing, vecs or [], strict=False):
+                    if vec:
+                        stored[d["id"]] = vec
+                        try:
+                            db.set_embedding(d["id"], vec)
+                        except Exception:
+                            log.exception("embedding backfill store failed doc=%s", d["id"])
             ranked = sorted(
                 (
                     (d, embeddings.cosine(query_vec[0], stored[d["id"]]))
@@ -1069,13 +1508,34 @@ def search(
                 ),
                 key=lambda x: -x[1],
             )
-            return {
+            results = [{"document": d, "score": round(float(sc), 4)} for d, sc in ranked if sc > 0]
+            still_missing = [d for d in docs if d["id"] not in stored]
+            note = None
+            if still_missing:
+                # Last-resort lexical fallback for docs with no embedding
+                # even after backfill, so they remain findable; labelled.
+                note = (
+                    f"{len(still_missing)} document(s) had no embedding; "
+                    "matched by keyword fallback"
+                )
+                if q:
+                    ql = q.lower()
+                    results += [
+                        {"document": d, "score": None}
+                        for d in still_missing
+                        if ql in (d.get("extracted_text") or "").lower()
+                        or ql in json.dumps(d.get("result") or {}).lower()
+                    ]
+            out = {
                 "mode": "semantic_embeddings",
                 "embedding_model": embeddings.model_name(),
-                "results": [
-                    {"document": d, "score": round(float(s), 4)} for d, s in ranked if s > 0
-                ],
+                "filters": filters,
+                "count": len(results[:limit]),
+                "results": results[:limit],
             }
+            if note:
+                out["note"] = note
+            return out
         from sklearn.feature_extraction.text import TfidfVectorizer
         from sklearn.metrics.pairwise import cosine_similarity
 
@@ -1086,12 +1546,13 @@ def search(
             matrix = TfidfVectorizer(stop_words="english").fit_transform(corpus + [q])
             sims = cosine_similarity(matrix[-1], matrix[:-1])[0]
             ranked = sorted(zip(docs, sims, strict=True), key=lambda x: -x[1])
+            results = [{"document": d, "score": round(float(sc), 4)} for d, sc in ranked if sc > 0]
             return {
                 "mode": "semantic_tfidf",
                 "note": "TF-IDF lexical fallback; install fastembed for real embeddings",
-                "results": [
-                    {"document": d, "score": round(float(s), 4)} for d, s in ranked if s > 0
-                ],
+                "filters": filters,
+                "count": len(results[:limit]),
+                "results": results[:limit],
             }
         except ValueError:
             pass  # empty vocabulary -> keyword fallback
@@ -1099,7 +1560,13 @@ def search(
     hits = [
         d
         for d in docs
-        if ql in (d.get("extracted_text") or "").lower()
+        if not ql
+        or ql in (d.get("extracted_text") or "").lower()
         or ql in json.dumps(d.get("result") or {}).lower()
     ]
-    return {"mode": "keyword", "results": [{"document": d, "score": None} for d in hits]}
+    return {
+        "mode": "keyword",
+        "filters": filters,
+        "count": len(hits[:limit]),
+        "results": [{"document": d, "score": None} for d in hits[:limit]],
+    }
