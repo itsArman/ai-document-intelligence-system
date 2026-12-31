@@ -731,8 +731,12 @@ function App() {
           <button className="secondary" onClick={() => {
             updateSearching(false); setSearchMeta(null); setSearchScores({}); load()
           }}>Show all</button>
+          <button onClick={() => exportResults('xlsx')}>Export all Excel</button>
           <button className="secondary" onClick={() => exportResults('csv')}>Export all CSV</button>
           <button className="secondary" onClick={() => exportResults('json')}>Export all JSON</button>
+          <button disabled={checked.size === 0}
+            onClick={() => exportResults('xlsx', [...checked])}>
+            Export selected Excel ({checked.size})</button>
           <button className="secondary" disabled={checked.size === 0}
             onClick={() => exportResults('csv', [...checked])}>
             Export selected CSV ({checked.size})</button>
