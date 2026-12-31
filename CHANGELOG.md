@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.2.3 — 2026-12-31
+- Formatted Excel (.xlsx) export for all/selected (styled frozen header,
+  auto-filter, column widths, fixed row height, typed numbers/dates,
+  status/manual-review highlighting); dashboard Export Excel is primary.
+- Export columns reordered core-invoice-first, metadata later, wide text
+  last; CSV `extracted_text` newlines flattened to ` | ` (JSON/XLSX keep
+  full text).
+
 ## 2.2.2 — 2026-12-31
 - Final-audit polish: API version synced (2.2.2), Bangla OCR evaluation
   re-run after sample tofu fix, traineddata downloads pinned by SHA-256.

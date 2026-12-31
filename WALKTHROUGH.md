@@ -33,11 +33,11 @@ mockups. Script / scene list:
     ranks the car-service invoice first (no shared keywords).
 12. Security quarantine: macro spreadsheet quarantined, never processed;
     register/multi-invoice parts listed as individual records.
-13. Export all / selected to CSV or JSON (dynamic fields, item names,
+13. Export all / selected to Excel, CSV or JSON (dynamic fields, item names,
     validation errors, full extracted text).
 14. REST API docs (`/docs`): upload, status, results, search, corrections,
     reprocess, export.
-15. Tests/evaluation: 180 tests, CI green, synthetic-labelled metrics
+15. Tests/evaluation: 182 tests, CI green, synthetic-labelled metrics
     stated honestly.
 16. Close — repo link, clone → start → upload → review → search → export.
 

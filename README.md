@@ -350,11 +350,15 @@ parts and `embedding_json`), `jobs` (persistent queue), `page_cache`
   polling uses summary rows without `extracted_text`. `max` restores
   the old 4-worker/4-OCR behaviour. Dashboard header shows the mode.
 - **Export:** one click exports **all** documents (every status) to a
-  single CSV (UTF-8 BOM for Excel/Bangla) or JSON, streamed row by row:
+  formatted **Excel (.xlsx)** workbook (styled/frozen/filterable header,
+  sensible column widths, fixed row height, real numbers/dates,
+  manual-review highlighting), a single CSV (UTF-8 BOM for Excel/Bangla,
+  `extracted_text` newlines flattened to ` | ` so rows stay one line
+  tall), or JSON, streamed row by row:
   all fields, item names + line items, extra fields, validation errors, AI decision,
   and the full `extracted_text`. Or tick rows (select-all-on-page
   included; selection survives pagination/polling) and **Export
-  selected** — `GET /export?format=csv&ids=id1,id2`, max 5000 ids,
+  selected** — `GET /export?format=xlsx|csv|json&ids=id1,id2`, max 5000 ids,
   unknown ids ignored, empty/over-cap selection is a 400. CSV columns are
   the **union of all fields present** across the exported documents (core
   columns first, dynamic fields sorted, blank where a document lacks a
