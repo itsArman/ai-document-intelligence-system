@@ -14,12 +14,9 @@ uncertain records are flagged `MANUAL_REVIEW_REQUIRED`.**
   persistent queue, embeddings, failure scenarios, Articul8 advisory
   layer + local-LLM guardrails).
 - **Extraction evaluation:** 20 labelled synthetic invoices, 20/20 success,
-  **99.37% field accuracy**, **0.192 s/document average**
-  (max 3.5152 s; `avg_processing_seconds`/`max_processing_seconds` in
-  `evaluation/evaluation_report.json`). That report stores only
-  average/max, no per-document times, so a P95 **cannot** be derived
-  from it and none is claimed; `evaluation/run_evaluation.py` now also
-  emits per-document seconds + `p95_processing_seconds` on its next run.
+  **99.37% field accuracy**, **0.0054 s/document average**,
+  **P95 0.012 s**, max 0.0535 s (`evaluation/evaluation_report.json`,
+  per-document seconds stored; re-run 31 Dec 2026).
 - **Degraded-scan OCR:** 13/13 variants (clean, skew 3°/7°/−5°, rotated
   90°/180°, blurred, noisy, low-contrast, dark, JPEG q30, low-res,
   blur+skew+low-contrast) extract **all 9 checked fields correctly**

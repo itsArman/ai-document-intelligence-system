@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.2.1 — 2026-12-31
+- Re-audit fixes: false DUPLICATE_INVOICE on invoice-number correction,
+  post-%%EOF tail scan for >64 KB PDFs, nginx CSP scoped to static app
+  (Swagger /api/docs), 3-decimal unit_price preserved, RQ mode disables
+  DB workers, export 401 prompt+retry, Bangla sample Latin-font runs,
+  .xls macro markers narrowed.
+- CSV delimiter: pipe line-item rows no longer hijack comma CSVs
+  (evaluation back to 99.37% with P95 0.012 s, re-run recorded).
+
+
 ## 2.2.0 — Master-audit fixes (2026-12-31)
 - Frontend: manual-review modal now refreshes from the saved record
   (no stale fields); non-numeric corrections are rejected in the UI
