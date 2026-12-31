@@ -76,8 +76,9 @@ def main():
         "engine": "tesseract ben+eng (fallback pass when RapidOCR is weak)",
         "field_accuracy": round(correct / total_fields, 4) if total_fields else None,
         "fields_checked_per_variant": len(EXPECTED),
-        "note": "invoice_number excluded: Latin INV- read unreliably by ben+eng; "
-        "reported per variant instead of scored",
+        "note": "invoice_number reported per variant, not scored; after the "
+        "sample font-run fix it reads INV-BN-001 exactly in all variants. "
+        "supplier_name conjunct ট্রেডার্স is the remaining weak field.",
         "variants": results,
     }
     out = Path(__file__).with_name("bangla_ocr_report.json")

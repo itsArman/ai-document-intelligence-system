@@ -1,27 +1,27 @@
 {
   "dataset": "synthetic Bangla invoice scans (rendered, seed-fixed text)",
   "engine": "tesseract ben+eng (fallback pass when RapidOCR is weak)",
-  "field_accuracy": 0.9286,
+  "field_accuracy": 0.881,
   "fields_checked_per_variant": 7,
-  "note": "invoice_number excluded: Latin INV- read unreliably by ben+eng; reported per variant instead of scored",
+  "note": "invoice_number reported per variant, not scored; after the sample font-run fix it reads INV-BN-001 exactly in all variants. supplier_name conjunct ট্রেডার্স is the remaining weak field.",
   "variants": {
     "clean": {
       "engine": "rapidocr+tesseract-ben+eng-merged",
-      "seconds": 9.12,
+      "seconds": 6.74,
       "fields_correct": {
         "invoice_date": true,
-        "supplier_name": true,
+        "supplier_name": false,
         "customer_name": true,
         "subtotal": true,
         "tax": true,
         "total": true,
         "currency": true
       },
-      "invoice_number_extracted": "000-00-001"
+      "invoice_number_extracted": "INV-BN-001"
     },
     "skew_5deg": {
       "engine": "rapidocr+tesseract-ben+eng-merged",
-      "seconds": 7.06,
+      "seconds": 4.63,
       "fields_correct": {
         "invoice_date": true,
         "supplier_name": false,
@@ -31,11 +31,11 @@
         "total": true,
         "currency": true
       },
-      "invoice_number_extracted": "700-00-001"
+      "invoice_number_extracted": "INV-BN-001"
     },
     "blurred": {
       "engine": "rapidocr+tesseract-ben+eng-merged",
-      "seconds": 6.1,
+      "seconds": 3.31,
       "fields_correct": {
         "invoice_date": true,
         "supplier_name": false,
@@ -45,39 +45,11 @@
         "total": true,
         "currency": true
       },
-      "invoice_number_extracted": "000-00-001"
+      "invoice_number_extracted": "INV-BN-001"
     },
     "low_contrast": {
       "engine": "rapidocr+tesseract-ben+eng-merged",
-      "seconds": 5.78,
-      "fields_correct": {
-        "invoice_date": true,
-        "supplier_name": true,
-        "customer_name": true,
-        "subtotal": true,
-        "tax": true,
-        "total": true,
-        "currency": true
-      },
-      "invoice_number_extracted": "000-00-001"
-    },
-    "low_res": {
-      "engine": "rapidocr+tesseract-ben+eng-merged",
-      "seconds": 6.76,
-      "fields_correct": {
-        "invoice_date": true,
-        "supplier_name": true,
-        "customer_name": true,
-        "subtotal": true,
-        "tax": true,
-        "total": true,
-        "currency": true
-      },
-      "invoice_number_extracted": "000-00-001"
-    },
-    "jpeg_q40": {
-      "engine": "rapidocr+tesseract-ben+eng-merged",
-      "seconds": 6.78,
+      "seconds": 3.21,
       "fields_correct": {
         "invoice_date": true,
         "supplier_name": false,
@@ -87,7 +59,35 @@
         "total": true,
         "currency": true
       },
-      "invoice_number_extracted": "000-00-001"
+      "invoice_number_extracted": "INV-BN-001"
+    },
+    "low_res": {
+      "engine": "rapidocr+tesseract-ben+eng-merged",
+      "seconds": 3.38,
+      "fields_correct": {
+        "invoice_date": true,
+        "supplier_name": true,
+        "customer_name": true,
+        "subtotal": true,
+        "tax": true,
+        "total": true,
+        "currency": true
+      },
+      "invoice_number_extracted": "INV-BN-001"
+    },
+    "jpeg_q40": {
+      "engine": "rapidocr+tesseract-ben+eng-merged",
+      "seconds": 3.52,
+      "fields_correct": {
+        "invoice_date": true,
+        "supplier_name": false,
+        "customer_name": true,
+        "subtotal": true,
+        "tax": true,
+        "total": true,
+        "currency": true
+      },
+      "invoice_number_extracted": "INV-BN-001"
     }
   }
 }
