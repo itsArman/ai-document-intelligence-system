@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.1.1 — Compose/container security (2026-12-31)
+- Compose: backend/frontend bind 127.0.0.1 only; PostgreSQL/Redis
+  publish no host ports; scale profile requires POSTGRES_PASSWORD
+  from the environment (weak default removed).
+- Containers run non-root (backend appuser, unprivileged nginx:8080).
+- Pillow CVE-2026-137940 documented (ImageMath unused; CI ignore with
+  justification until a fixed release is installable).
+- Bandit B608/B310 warnings verified one by one; nosec with reasons,
+  Ollama URL scheme validated.
+
 ## 2.1.0 — Re-review follow-ups (2026-12-31)
 - Semantic embeddings by default: easy setup installs fastembed
   (`SKIP_EMBEDDINGS=1` opts out), model downloads lazily on first

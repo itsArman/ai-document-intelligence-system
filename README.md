@@ -394,6 +394,16 @@ parts and `embedding_json`), `jobs` (persistent queue), `page_cache`
   the walkthrough (`WALKTHROUGH.md`), not in a headed desktop browser.
 - Auth is a single optional API key, not user accounts/roles; put the API
   behind TLS/a reverse proxy for any real deployment.
+- **Pillow CVE-2026-137940**: pip-audit flags Pillow 13.0.0 (ImageMath
+  crash). This codebase never calls `ImageMath` (grep-verified), so
+  practical risk is low; no fixed release was installable from the
+  package index at last check (13.1.0 not published there), so CI
+  ignores this one CVE with a justification comment. Upgrade the pin
+  as soon as a fixed Pillow is available.
+- Compose binds backend/frontend to `127.0.0.1` only; PostgreSQL and
+  Redis publish no host ports (internal network only) and the scale
+  profile requires `POSTGRES_PASSWORD` from the environment (no
+  default). Containers run as non-root users.
 - Articul8 Bivia is advisory only and was live-verified on 6 synthetic
   feature summaries, not real documents; its probability is a model
   output, not a proven accuracy. The layer is disabled unless the

@@ -80,9 +80,14 @@ being "unhackable" — no such claim is made.
 
 ## Deployment checklist
 
-1. Reverse proxy with TLS in front, `AUTH_ENABLED=1` + a strong
-   `AUTH_API_KEY` (or stronger auth); app bound to
-   localhost/private interface only.
+1. Reverse proxy with TLS/HTTPS in front, `AUTH_ENABLED=1` + a strong
+   `AUTH_API_KEY` (auth ON by default in production; this assessment
+   build ships it off for zero-hassle review); add user/role-based
+   access (RBAC) for multi-user use; app bound to
+   localhost/private interface only. Compose already binds
+   127.0.0.1, publishes no Postgres/Redis ports, requires
+   `POSTGRES_PASSWORD` from the environment, and runs containers
+   as non-root users (backend `appuser`, unprivileged nginx).
 2. `ALLOWED_HOSTS=<your-host>`, `CORS_ORIGINS=<your-frontend-origin>`,
    `TRUST_PROXY=1` only if the proxy strips/sets `X-Forwarded-For`.
 3. Lower `MAX_UPLOAD_MB` / `MAX_FILES_PER_UPLOAD` / rate limits to the
@@ -96,3 +101,22 @@ being "unhackable" — no such claim is made.
 Assessment context: report issues to the repository owner via GitHub
 (private vulnerability reporting if enabled, otherwise an issue without
 exploit details). No bounty is offered.
+
+## Known dependency advisory
+
+- **Pillow 13.0.0 / CVE-2026-137940** (ImageMath crash): the code never
+  imports or calls `ImageMath`, so the vulnerable path is unreachable;
+  risk assessed low. No fixed Pillow was installable from the package
+  index at last check (13.1.0 absent), so CI `pip-audit` ignores this
+  single CVE with a justification comment in `.github/workflows/ci.yml`.
+  Upgrade the pin when a fixed release appears.
+
+## Bandit SQL-string warnings (verified)
+
+Bandit reports medium B608 warnings for f-string SQL in
+`backend/app/db.py`. Each was checked: table/column names come only
+from internal literals or an explicit allow-list, `IN (...)` clauses
+contain only `?` placeholders, and every value is parameterised.
+Verified-safe lines carry `# nosec B608` with the reason inline.
+The two medium B310 `urlopen` warnings (Ollama client) are likewise
+verified: `_host()` only allows http/https operator-configured URLs.
