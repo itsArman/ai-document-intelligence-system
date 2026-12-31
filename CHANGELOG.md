@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.2.2 — 2026-12-31
+- Final-audit polish: API version synced (2.2.2), Bangla OCR evaluation
+  re-run after sample tofu fix, traineddata downloads pinned by SHA-256.
+
 ## 2.2.1 — 2026-12-31
 - Re-audit fixes: false DUPLICATE_INVOICE on invoice-number correction,
   post-%%EOF tail scan for >64 KB PDFs, nginx CSP scoped to static app

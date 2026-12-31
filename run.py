@@ -23,6 +23,7 @@ Both end up here. This script:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import shutil
 import signal
@@ -220,6 +221,12 @@ def ensure_frontend_deps() -> None:
 
 
 TESSDATA_URL = "https://raw.githubusercontent.com/tesseract-ocr/tessdata/main/{lang}.traineddata"
+# Pinned SHA-256 of the official tessdata models (verified 2026-12-31);
+# a download that does not match is rejected, never used.
+TRAINEDDATA_SHA256 = {
+    "ben": "6023b62209ffcc089452781ab963144f7b21cea78f61d1cfb0d98d490249f828",
+    "eng": "daa0c97d651c19fba3b25e81317cd697e9908c8208090c94c3905381c23fc047",
+}
 WINGET_TESSERACT_ID = "UB-Mannheim.TesseractOCR"
 
 
@@ -297,6 +304,9 @@ def download_traineddata(lang: str, dest_dir: Path) -> bool:
         return False
     if len(data) < 100_000 or data[:1] == b"<":  # real models are MBs, not HTML
         return False
+    expected = TRAINEDDATA_SHA256.get(lang)
+    if expected and hashlib.sha256(data).hexdigest() != expected:
+        return False  # tampered/truncated download: reject, fall back gracefully
     tmp.write_bytes(data)
     tmp.replace(dest)
     return True

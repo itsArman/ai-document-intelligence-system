@@ -37,7 +37,7 @@ mockups. Script / scene list:
     validation errors, full extracted text).
 14. REST API docs (`/docs`): upload, status, results, search, corrections,
     reprocess, export.
-15. Tests/evaluation: 177 tests, CI green, synthetic-labelled metrics
+15. Tests/evaluation: 180 tests, CI green, synthetic-labelled metrics
     stated honestly.
 16. Close — repo link, clone → start → upload → review → search → export.
 
