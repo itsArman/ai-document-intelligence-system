@@ -9,9 +9,9 @@ for py in python3.12 python3 python; do
     exec "$py" run.py "$@"
   fi
 done
-echo "Python পাওয়া যায় নাই / Python not found."
-echo "Python 3.12 install করো / Install Python 3.12:"
+echo "Python not found."
+echo "Install Python 3.12:"
 echo "  Ubuntu/Debian: sudo apt install python3.12 python3.12-venv"
 echo "  macOS:         brew install python@3.12"
-echo "তারপর ./start.sh আবার চালাও / Then run ./start.sh again."
+echo "Then run bash start.sh again."
 exit 1

@@ -21,16 +21,16 @@ if not errorlevel 1 (
     python run.py %*
     goto :done
 )
-echo Python pawa jay nai / Python not found.
-echo Python 3.12 install koro / Install Python 3.12:
+echo Python not found.
+echo Install Python 3.12:
 echo   winget install -e --id Python.Python.3.12 --accept-source-agreements --accept-package-agreements
-echo Tarpor START.bat abar double-click koro / Then double-click START.bat again.
+echo Then double-click START.bat again.
 pause
 exit /b 1
 
 :done
 if errorlevel 1 (
     echo.
-    echo Kichu ekta atkaiya geche / Something failed - uporer message poro.
+    echo Something failed - see the message above.
     pause
 )

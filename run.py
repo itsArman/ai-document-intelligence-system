@@ -41,8 +41,8 @@ FRONTEND_PORT = 5173
 REQUIRED_PY = (3, 12)
 
 
-def say(bn: str, en: str) -> None:
-    print(f"==> {bn} | {en}", flush=True)
+def say(message: str) -> None:
+    print(f"==> {message}", flush=True)
 
 
 def is_windows(platform: str | None = None) -> bool:
@@ -132,9 +132,9 @@ def python_missing_help(platform: str | None = None) -> str:
     else:
         install = "sudo apt install python3.12 python3.12-venv  (or your distro's package)"
     return (
-        "Python 3.12 পাওয়া যায় নাই / Python 3.12 not found.\n"
-        "এই project-এর OCR library (rapidocr-onnxruntime) Python 3.13+ এ চলে না,\n"
-        "তাই ঠিক 3.12 লাগবে (পাশাপাশি install করলেই হবে, পুরানো Python মুছতে হবে না)।\n"
+        "Python 3.12 not found.\n"
+        "The OCR library (rapidocr-onnxruntime) has no Python 3.13+ wheel,\n"
+        "so exactly 3.12 is required (install it alongside your current Python).\n"
         "Install it alongside your current Python, then run START again:\n"
         f"  {install}\n"
         "  or download from https://www.python.org/downloads/release/python-3120/"
@@ -147,11 +147,10 @@ def ensure_venv(py312: list[str]) -> Path:
         if _version_of([str(vpy)]) == REQUIRED_PY:
             return vpy
         say(
-            "পুরানো .venv ভুল Python দিয়ে বানানো, নতুন করে বানাইতেছি",
             "Existing .venv uses the wrong Python; recreating it",
         )
         shutil.rmtree(ROOT / ".venv")
-    say("Virtual environment বানাইতেছি", "Creating .venv")
+    say("Creating .venv")
     subprocess.run([*py312, "-m", "venv", str(ROOT / ".venv")], check=True)
     return vpy
 
@@ -163,10 +162,9 @@ def backend_deps_ready(vpy: Path) -> bool:
 
 def ensure_backend_deps(vpy: Path) -> None:
     if backend_deps_ready(vpy):
-        say("Backend package আগেই install করা আছে", "Backend packages already installed")
+        say("Backend packages already installed")
         return
     say(
-        "Backend package install হইতেছে (প্রথমবার কয়েক মিনিট লাগতে পারে)",
         "Installing backend packages (first run can take a few minutes)",
     )
     req = ROOT / "backend" / "requirements.txt"
@@ -185,36 +183,34 @@ def ensure_embeddings(vpy: Path) -> None:
     TF-IDF, labelled as such. Opt out with SKIP_EMBEDDINGS=1.
     """
     if os.environ.get("SKIP_EMBEDDINGS") == "1" or os.environ.get("EMBEDDINGS") == "off":
-        say("Semantic embeddings skip করা হইছে (TF-IDF fallback)", "Embeddings skipped (TF-IDF)")
+        say("Embeddings skipped (TF-IDF)")
         return
     probe = subprocess.run([str(vpy), "-c", "import fastembed"], capture_output=True)
     if probe.returncode == 0:
-        say("Semantic embeddings ready (model প্রথম search-এ নামবে)", "Embeddings ready (lazy model)")
+        say("Embeddings ready (lazy model)")
         return
     say(
-        "Semantic search-এর জন্য fastembed install হইতেছে",
         "Installing fastembed for real semantic search (one-time)",
     )
     result = subprocess.run([str(vpy), "-m", "pip", "install", "fastembed==0.10.0"])
     if result.returncode != 0:
         say(
-            "fastembed install হয় নাই — semantic search TF-IDF fallback-এ চলবে",
             "fastembed install failed — semantic search uses labelled TF-IDF fallback",
         )
 
 
 def ensure_frontend_deps() -> None:
     if (ROOT / "frontend" / "node_modules" / "vite").exists():
-        say("Frontend package আগেই install করা আছে", "Frontend packages already installed")
+        say("Frontend packages already installed")
         return
     npm = npm_command()
     if not shutil.which(npm) and not shutil.which("node"):
         raise SystemExit(
-            "Node.js পাওয়া যায় নাই / Node.js not found. Install Node 22+ from "
+            "Node.js not found. Install Node 22+ from "
             "https://nodejs.org (Windows: winget install OpenJS.NodeJS.LTS), "
             "then run START again."
         )
-    say("Frontend package install হইতেছে", "Installing frontend packages (npm ci)")
+    say("Installing frontend packages (npm ci)")
     cwd = ROOT / "frontend"
     if subprocess.run([npm, "ci"], cwd=cwd).returncode != 0:
         subprocess.run([npm, "install"], cwd=cwd, check=True)
@@ -315,16 +311,15 @@ def download_traineddata(lang: str, dest_dir: Path) -> bool:
 def _bangla_manual_help() -> None:
     if is_windows():
         print(
-            "  হাতে install / Manual: winget install UB-Mannheim.TesseractOCR"
-            " তারপর আবার START দাও (ben data নিজে নেমে যাবে) / then run START"
-            " again (Bengali data downloads automatically)."
+            "  Manual install: winget install UB-Mannheim.TesseractOCR"
+            " then run START again (Bengali data downloads automatically)."
         )
     elif sys.platform == "darwin":
-        print("  হাতে install / Manual: brew install tesseract tesseract-lang, তারপর START আবার দাও")
+        print("  Manual install: brew install tesseract tesseract-lang, then run START again")
     else:
         print(
-            "  হাতে install / Manual: sudo apt install tesseract-ocr"
-            " tesseract-ocr-ben, তারপর START আবার দাও"
+            "  Manual install: sudo apt install tesseract-ocr"
+            " tesseract-ocr-ben, then run START again"
         )
 
 
@@ -336,12 +331,11 @@ def ensure_bangla_ocr() -> dict[str, str]:
     Opt out with SKIP_BANGLA_OCR_INSTALL=1.
     """
     if os.environ.get("SKIP_BANGLA_OCR_INSTALL"):
-        say("Bangla OCR setup skip করা হইছে", "Bangla OCR setup skipped by env")
+        say("Bangla OCR setup skipped by env")
         return {}
     exe = find_tesseract()
     if exe is None and is_windows() and shutil.which("winget"):
         say(
-            "Bangla OCR-এর জন্য Tesseract install হইতেছে (UAC prompt আসলে Yes দিও)",
             "Installing Tesseract for Bangla OCR via winget (approve UAC if asked)",
         )
         try:
@@ -351,30 +345,27 @@ def ensure_bangla_ocr() -> dict[str, str]:
         exe = find_tesseract()
     if exe is None:
         say(
-            "Tesseract নাই, Bangla scan OCR ছাড়াই চলবে",
             "Tesseract not found; continuing without Bangla scan OCR",
         )
         _bangla_manual_help()
         return {}
     if {"ben", "eng"} <= tesseract_langs(exe):
-        say("Bangla OCR ready (Tesseract ben+eng)", "Bangla OCR ready (Tesseract ben+eng)")
+        say("Bangla OCR ready (Tesseract ben+eng)")
         return {"TESSERACT_CMD": exe}
     # Binary exists but ben missing (the winget default): fetch ben+eng
     # into project-local tessdata — no admin, and both are needed because
     # TESSDATA_PREFIX hides the system tessdata entirely.
     local = tessdata_dir()
     say(
-        "Bangla (ben) OCR data download হইতেছে",
         "Downloading Bengali (ben) + English OCR data into tessdata/",
     )
     if all(download_traineddata(lang, local) for lang in ("ben", "eng")) and {
         "ben",
         "eng",
     } <= tesseract_langs(exe, local):
-        say("Bangla OCR ready (project tessdata)", "Bangla OCR ready (project tessdata/)")
+        say("Bangla OCR ready (project tessdata/)")
         return {"TESSERACT_CMD": exe, "TESSDATA_PREFIX": str(local)}
     say(
-        "Bangla data download হয় নাই, Bangla scan OCR ছাড়াই চলবে",
         "Bengali data download failed; continuing without Bangla scan OCR",
     )
     _bangla_manual_help()
@@ -429,8 +420,6 @@ def ensure_local_llm(interactive: bool = True) -> dict[str, str]:
     exe = shutil.which("ollama")
     if not exe:
         say(
-            "Local LLM (Ollama) নাই — label-ছাড়া invoice-এ rules-only চলবে। "
-            "চাইলে ollama.com থাইকা install কইরা আবার START দাও",
             "Local LLM (Ollama) not found — rules-only extraction. "
             "Install from ollama.com and restart to enable label-less invoices",
         )
@@ -441,31 +430,23 @@ def ensure_local_llm(interactive: bool = True) -> dict[str, str]:
     except Exception:
         have = False
     if have:
-        say(f"Local LLM ready ({model})", f"Local LLM ready ({model})")
+        say(f"Local LLM ready ({model})")
         return {"LLM_MODE": "auto"}
     want = os.environ.get("INSTALL_LOCAL_LLM") == "1"
     if not want and interactive and sys.stdin.isatty():
         try:
-            ans = (
-                input(
-                    f"Ollama আছে, model {model} (~1 GB) download করবো? [y/N] "
-                    f"/ Pull local LLM model {model}? [y/N] "
-                )
-                .strip()
-                .lower()
-            )
+            ans = input(f"Pull local LLM model {model} (~1 GB)? [y/N] ").strip().lower()
             want = ans in ("y", "yes")
         except EOFError:
             want = False
     if want:
-        say(f"Model download হইতেছে ({model})…", f"Pulling model {model} (one-time)…")
+        say(f"Pulling model {model} (one-time)…")
         try:
             subprocess.run([exe, "pull", model], timeout=1800)
         except Exception:
-            say("Model download হয় নাই, rules-only চলবে", "Model pull failed; continuing rules-only")
+            say("Model pull failed; continuing rules-only")
     else:
         say(
-            f"Local LLM model নাই — পরে চাইলে: ollama pull {model}",
             f"Local LLM model missing — enable later with: ollama pull {model}",
         )
     return {"LLM_MODE": "auto"}
@@ -502,8 +483,6 @@ def main(argv: list[str] | None = None) -> int:
             print(python_missing_help())
             return 1
         say(
-            f"Python {sys.version_info[0]}.{sys.version_info[1]} দিয়ে শুরু হইছিল, "
-            "3.12 দিয়ে আবার চালাইতেছি",
             "Restarting launcher under Python 3.12",
         )
         env = {**os.environ, "RUN_PY_REEXEC": "1"}
@@ -514,7 +493,6 @@ def main(argv: list[str] | None = None) -> int:
     _vpy, bangla_env = setup()
     if args.setup_only:
         say(
-            "Setup শেষ। চালাইতে START.bat / bash start.sh দাও",
             "Setup done. Run START.bat / bash start.sh to start",
         )
         return 0
@@ -524,37 +502,28 @@ def main(argv: list[str] | None = None) -> int:
         if not args.frontend_only:
             if not port_free(BACKEND_PORT):
                 raise SystemExit(
-                    f"Port {BACKEND_PORT} আগেই ব্যবহার হইতেছে / already in use — "
-                    "আগের backend window বন্ধ কইরা আবার চালাও / close the old "
-                    "backend window and run START again."
+                    f"Port {BACKEND_PORT} is already in use — "
+                    "close the old backend window and run START again."
                 )
-            say("Backend চালু হইতেছে", f"Starting backend on :{BACKEND_PORT}")
+            say(f"Starting backend on :{BACKEND_PORT}")
             procs.append(
                 spawn(backend_command(), ROOT / "backend", env={**os.environ, **bangla_env})
             )
         if not args.backend_only:
             if not port_free(FRONTEND_PORT):
                 raise SystemExit(
-                    f"Port {FRONTEND_PORT} আগেই ব্যবহার হইতেছে / already in use — "
-                    "আগের frontend window বন্ধ কইরা আবার চালাও / close the old "
-                    "frontend window and run START again."
+                    f"Port {FRONTEND_PORT} is already in use — "
+                    "close the old frontend window and run START again."
                 )
-            say("Frontend চালু হইতেছে", f"Starting frontend on :{FRONTEND_PORT}")
+            say(f"Starting frontend on :{FRONTEND_PORT}")
             procs.append(spawn(frontend_command(), ROOT / "frontend"))
 
         if not args.frontend_only and not wait_healthy(f"http://127.0.0.1:{BACKEND_PORT}/health"):
-            raise SystemExit(
-                "Backend চালু হয় নাই / backend did not become healthy; "
-                "উপরের error দেখো / see errors above"
-            )
+            raise SystemExit("Backend did not become healthy; see errors above")
         url = f"http://localhost:{FRONTEND_PORT}"
         if not args.backend_only and not wait_healthy(url):
-            raise SystemExit(
-                "Frontend চালু হয় নাই / frontend did not become ready; "
-                "উপরের error দেখো / see errors above"
-            )
+            raise SystemExit("Frontend did not become ready; see errors above")
         say(
-            f"সব ready! Dashboard: {url}  (বন্ধ করতে Ctrl+C)",
             f"All ready! Dashboard: {url}  (Ctrl+C stops everything)",
         )
         if not args.no_browser and not args.backend_only:
@@ -562,10 +531,10 @@ def main(argv: list[str] | None = None) -> int:
         while all(p.poll() is None for p in procs):
             time.sleep(0.5)
         dead = next(p for p in procs if p.poll() is not None)
-        say("একটা server বন্ধ হইয়া গেছে, বাকিটাও বন্ধ করতেছি", "A server exited; stopping the other")
+        say("A server exited; stopping the other")
         return dead.returncode or 1
     except KeyboardInterrupt:
-        say("বন্ধ করতেছি", "Stopping")
+        say("Stopping")
         return 0
     finally:
         for p in procs:

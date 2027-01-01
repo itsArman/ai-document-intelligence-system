@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.2.4 — 2027-01-01
+- Launcher and UI messages are English-only (console output, START.bat,
+  start.sh, field placeholder); Bangla remains a supported document
+  language for OCR/extraction.
+
 ## 2.2.3 — 2026-12-31
 - Formatted Excel (.xlsx) export for all/selected (styled frozen header,
   auto-filter, column widths, fixed row height, typed numbers/dates,
