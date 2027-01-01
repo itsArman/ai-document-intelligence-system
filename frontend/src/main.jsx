@@ -837,7 +837,7 @@ function App() {
                 </tbody></table></div>
               ) : <p className="muted">No extra fields in this document.</p>}
               <div className="row">
-                <input placeholder="New field name (e.g. ব্যাংক)" value={newField}
+                <input placeholder="New field name (e.g. Bank)" value={newField}
                   onChange={e => setNewField(e.target.value)} aria-label="New field name" />
                 <input placeholder="Value" value={newValue}
                   onChange={e => setNewValue(e.target.value)} aria-label="New field value" />
