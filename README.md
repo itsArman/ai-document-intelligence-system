@@ -148,7 +148,7 @@ brief; full rationale table in `docs_architecture.md`.
 ```bash
 git clone https://github.com/itsArman/ai-document-intelligence-system.git
 cd ai-document-intelligence-system
-# Windows: double-click START.bat      Linux/Mac: ./start.sh
+# Windows: double-click START.bat      Linux/Mac: bash start.sh
 ```
 That single run does everything: finds Python 3.12, creates `.venv`,
 installs backend + frontend packages, starts backend (:8000) and
@@ -179,7 +179,7 @@ Troubleshooting: Python 3.13+ cannot install the OCR library
 Windows `winget install -e --id Python.Python.3.12`; PowerShell
 "scripts disabled" is avoided by using `npm.cmd`; if a port is already
 in use, close the old backend/frontend window and run START again.
-Flags: `START.bat --setup-only` / `./start.sh --no-browser`
+Flags: `START.bat --setup-only` / `bash start.sh --no-browser`
 (also `--backend-only`, `--frontend-only`).
 
 ### Manual setup

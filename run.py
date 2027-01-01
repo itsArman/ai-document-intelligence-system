@@ -3,7 +3,7 @@
 
 One run after `git clone` installs everything and starts the tool:
   Windows: double-click START.bat
-  Linux/Mac: ./start.sh
+  Linux/Mac: bash start.sh
 Both end up here. This script:
   1. finds Python 3.12 exactly (rapidocr-onnxruntime has no 3.13+ wheel),
      re-execing itself with it when launched by another Python;
@@ -514,8 +514,8 @@ def main(argv: list[str] | None = None) -> int:
     _vpy, bangla_env = setup()
     if args.setup_only:
         say(
-            "Setup শেষ। চালাইতে START.bat / ./start.sh দাও",
-            "Setup done. Run START.bat / ./start.sh to start",
+            "Setup শেষ। চালাইতে START.bat / bash start.sh দাও",
+            "Setup done. Run START.bat / bash start.sh to start",
         )
         return 0
 
