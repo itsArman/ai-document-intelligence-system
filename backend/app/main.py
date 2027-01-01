@@ -103,7 +103,7 @@ async def _lifespan(_app):
 app = FastAPI(
     lifespan=_lifespan,
     title="Document Intelligence API",
-    version="2.2.3",  # synced with CHANGELOG.md (DOC-01)
+    version="2.2.4",  # synced with CHANGELOG.md (DOC-01)
     description="Upload invoices (PDF/JPG/PNG/TIFF/XLSX/XLS/CSV), extract "
     "structured fields, validate, search and correct. Missing "
     "fields are null, never invented; uncertain records are "
